@@ -200,12 +200,36 @@ for w in warn:
     print("release: WARN version mismatch -> " + w, file=sys.stderr)
 PY
 
-# ---- 打 zip：包内以 manifest.json 为根 ----
+# ---- 打 zip：包内以 manifest.json 为根，固定时间戳保证可复现 ----
+# 同样的内容重复打包得到字节相同的 zip，git 里不会出现无意义的二进制 diff。
 rm -f "$ZIP"
-( cd "$UNPACKED" && zip -r -X -q "$ZIP" . -x '.*' -x '*/.*' ) || die "zip failed"
+PACKED=$(python3 - "$UNPACKED" "$ZIP" <<'PY'
+import os, sys, zipfile
+
+stage, out = sys.argv[1], sys.argv[2]
+entries = []
+for root, dirs, files in os.walk(stage):
+    dirs[:] = [d for d in dirs if d != ".DS_Store"]
+    for f in files:
+        if f == ".DS_Store":
+            continue
+        full = os.path.join(root, f)
+        entries.append((os.path.relpath(full, stage), full))
+entries.sort()
+
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+    for rel, full in entries:
+        info = zipfile.ZipInfo(rel, date_time=(1980, 1, 1, 0, 0, 0))
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.external_attr = 0o644 << 16
+        with open(full, "rb") as fh:
+            z.writestr(info, fh.read())
+
+print(len(entries))
+PY
+) || die "zip failed"
 
 STAGED=$(find "$UNPACKED" -type f ! -name '.DS_Store' | wc -l | tr -d ' ')
-PACKED=$(unzip -Z1 "$ZIP" | grep -vc '/$' || true)
 [ "$STAGED" = "$PACKED" ] || die "zip file count mismatch: staged=$STAGED packed=$PACKED"
 
 printf '%s' "$FP" > "$STAMP"
