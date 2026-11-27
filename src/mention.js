@@ -230,7 +230,7 @@ function bindRow(row, index) {
   row.addEventListener("click", function (event) {
     event.preventDefault();
     event.stopPropagation();
-    choose(index);
+    choose(index, "pointer");
   });
 }
 
@@ -631,7 +631,7 @@ function onMentionPointer(event) {
   event.preventDefault();
   event.stopImmediatePropagation();
   if (!row) return;
-  choose(Number(row.dataset.index));
+  choose(Number(row.dataset.index), "pointer");
 }
 
 export function installMentionPointerGuard() {
@@ -640,7 +640,7 @@ export function installMentionPointerGuard() {
   });
 }
 
-function choose(index) {
+function choose(index, via) {
   const now = Date.now();
   if (now - chooseStamp < 350) return;
   const row = rows()[index];
@@ -654,6 +654,7 @@ function choose(index) {
           source: MSG_SOURCE,
           kind: row.person.kind,
           label: row.person.label,
+          pick: via === "pointer" ? "pointer" : "",
         },
       })
     );
@@ -668,6 +669,7 @@ function choose(index) {
         source: MSG_SOURCE,
         url: row.doc.url,
         title: row.doc.title || "",
+        pick: via === "pointer" ? "pointer" : "",
       },
     })
   );
@@ -711,7 +713,7 @@ function onKeyDown(event) {
   } else if (event.key === "Enter" && !event.isComposing) {
     event.preventDefault();
     event.stopPropagation();
-    if (ui.active >= 0) choose(ui.active);
+    if (ui.active >= 0) choose(ui.active, "key");
   } else if (event.key === "Escape") {
     ui.dismissed = true;
     close();

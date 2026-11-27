@@ -838,6 +838,7 @@ const MELO_CARET_SETTLE_MS = 80;
 let mentionActive = false;
 let mentionTimer = 0;
 let savedMention = null;
+let savedSmartAnchor = null;
 let forgetMentionTimer = 0;
 let meloCaretTimer = 0;
 let meloModelTimer = 0;
@@ -950,21 +951,23 @@ function readMention() {
   return readMentionFromSelection() || readMentionFromMelo();
 }
 
-function locateMelo(captured) {
+function locateMelo(captured, allowRestore) {
   const melo = meloEditor(false);
   if (!melo || !captured?.text || captured.docId !== parseDocPath(location.pathname)?.id) return null;
   // 失焦后可恢复输入框，但不能搜索附近同名 @ 并误替换其他正文。
   if (String(melo.pool.subText(captured.start, captured.text.length)) !== captured.text) return null;
   const range = melo.state.selection?.gcpRange;
   const end = captured.start + captured.text.length;
-  if (!range || !((range.len === 0 && range.gcpBegin === end) ||
-    (range.gcpBegin === captured.start && range.len === captured.text.length))) return null;
+  const aligned = Boolean(range && ((range.len === 0 && range.gcpBegin === end) ||
+    (range.gcpBegin === captured.start && range.len === captured.text.length)));
+  // 鼠标点面板时模型选区可能先被编辑器挪走；文本仍然对得上就重新选中，效果和回车一致。
+  if (!aligned && !allowRestore) return null;
   return { melo, start: captured.start, len: captured.text.length };
 }
 
 // 选中 @ 关键字后粘贴，编辑器会把选区整段换成文档链接。
-function selectMeloMention(captured) {
-  const located = locateMelo(captured);
+function selectMeloMention(captured, allowRestore) {
+  const located = locateMelo(captured, allowRestore);
   if (!located) return null;
   located.melo.input.focus({ preventScroll: true });
   located.melo.state.moveTo(located.start, located.len);
@@ -1018,6 +1021,24 @@ function canvasText(title) {
 }
 
 // 页面上读到的 @ 关键字必须和模型里光标前的文字对得上，才按模型位置替换。
+function restoredCanvasRange() {
+  const anchor = savedSmartAnchor;
+  if (!anchor || anchor.docId !== parseDocPath(location.pathname)?.id) return null;
+  const store = anchor.store;
+  if (!store || !Array.isArray(store.title)) return null;
+  if (canvasText(store.title).slice(anchor.start, anchor.end) !== anchor.text) return null;
+  return { store, start: anchor.start, end: anchor.end, text: anchor.text };
+}
+
+function rememberSmartAnchor(hit) {
+  if (hit?.melo) return;
+  const canvas = smartCanvas();
+  if (!canvas) return;
+  const range = canvasMentionRange(canvas, captureOf(hit));
+  if (!range) return;
+  savedSmartAnchor = { ...range, docId: parseDocPath(location.pathname)?.id || "" };
+}
+
 function canvasMentionRange(canvas, captured) {
   const text = cleanText(captured?.text);
   const selection = canvas.selection?.multiSelection;
@@ -1033,11 +1054,12 @@ function canvasMentionRange(canvas, captured) {
 // execCommand 插进 DOM 的文字不会进智能文档的模型，既不保存也不同步。
 // 这里照编辑器自己「插入链接」的流程走：先把 @ 关键字整段换成链接，再补拉文档信息，
 // 补到文档类型后链接才显示成带文档图标的原生样式，否则只是通用链接图标。
-function insertCanvasLink(canvas, captured, url, title) {
-  const range = canvasMentionRange(canvas, captured);
+function insertCanvasLink(canvas, captured, url, title, allowRestore) {
+  const range = canvasMentionRange(canvas, captured) || (allowRestore ? restoredCanvasRange() : null);
   if (!range) return false;
   const { store, start, end } = range;
   const name = title || url;
+  savedSmartAnchor = null;
   // 结束 @ 触发，编辑器会随之收起原生联系人面板。
   canvas.trigger.endTrigger();
   let quoted = false;
@@ -1136,6 +1158,7 @@ function publishMention() {
   rememberMention(hit);
   mentionActive = true;
   cacheNativeItems();
+  rememberSmartAnchor(hit);
   dispatchMention({
     active: true,
     query: hit.query,
@@ -1383,14 +1406,16 @@ function onInsertDoc(event) {
   const url = String(detail.url || "").trim();
   const title = String(detail.title || "").trim();
   if (!parseDocUrl(url)) return;
+  const pointerPick = detail.pick === "pointer";
   const typed = mentionTarget();
   // 普通文档要先选中文本流里的 @ 关键字，直接粘贴才会整段换成文档链接；
   // 选不中就整个放弃，换成别的方式只会在错误的位置留下一段链接。
-  if (typed?.melo && !selectMeloMention(typed)) return;
+  // 鼠标点击是 pointerPick：文本仍对得上时允许恢复一次模型选区，和回车一致。
+  if (typed?.melo && !selectMeloMention(typed, pointerPick)) return;
   const canvas = typed?.melo ? null : smartCanvas();
   if (canvas) {
     // 智能文档同理：模型里对不上 @ 关键字就不插。
-    if (!insertCanvasLink(canvas, typed, url, title)) return;
+    if (!insertCanvasLink(canvas, typed, url, title, pointerPick)) return;
   } else {
     if (typed && !typed.melo) {
       armMention(typed, false);
@@ -1410,7 +1435,7 @@ function onInsertDoc(event) {
   dispatchMention({ active: false });
 }
 
-window.__WECOM_BETTER__ = "1.1.9";
+window.__WECOM_BETTER__ = "1.1.10";
 document.addEventListener(HELLO_EVENT, publish);
 document.addEventListener(WEB_LAYOUT_EVENT, onWebLayoutMessage);
 document.addEventListener(INSERT_DOC_EVENT, onInsertDoc);

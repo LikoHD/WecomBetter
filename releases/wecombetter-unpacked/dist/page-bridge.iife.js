@@ -858,6 +858,7 @@
   var mentionActive = false;
   var mentionTimer = 0;
   var savedMention = null;
+  var savedSmartAnchor = null;
   var forgetMentionTimer = 0;
   var meloCaretTimer = 0;
   var meloModelTimer = 0;
@@ -953,17 +954,18 @@
   function readMention() {
     return readMentionFromSelection() || readMentionFromMelo();
   }
-  function locateMelo(captured) {
+  function locateMelo(captured, allowRestore) {
     const melo = meloEditor(false);
     if (!melo || !captured?.text || captured.docId !== parseDocPath(location.pathname)?.id) return null;
     if (String(melo.pool.subText(captured.start, captured.text.length)) !== captured.text) return null;
     const range = melo.state.selection?.gcpRange;
     const end = captured.start + captured.text.length;
-    if (!range || !(range.len === 0 && range.gcpBegin === end || range.gcpBegin === captured.start && range.len === captured.text.length)) return null;
+    const aligned = Boolean(range && (range.len === 0 && range.gcpBegin === end || range.gcpBegin === captured.start && range.len === captured.text.length));
+    if (!aligned && !allowRestore) return null;
     return { melo, start: captured.start, len: captured.text.length };
   }
-  function selectMeloMention(captured) {
-    const located = locateMelo(captured);
+  function selectMeloMention(captured, allowRestore) {
+    const located = locateMelo(captured, allowRestore);
     if (!located) return null;
     located.melo.input.focus({ preventScroll: true });
     located.melo.state.moveTo(located.start, located.len);
@@ -1003,6 +1005,22 @@
     for (const token of Array.from(title || [])) text += String(token?.[0] ?? "");
     return text;
   }
+  function restoredCanvasRange() {
+    const anchor = savedSmartAnchor;
+    if (!anchor || anchor.docId !== parseDocPath(location.pathname)?.id) return null;
+    const store = anchor.store;
+    if (!store || !Array.isArray(store.title)) return null;
+    if (canvasText(store.title).slice(anchor.start, anchor.end) !== anchor.text) return null;
+    return { store, start: anchor.start, end: anchor.end, text: anchor.text };
+  }
+  function rememberSmartAnchor(hit) {
+    if (hit?.melo) return;
+    const canvas = smartCanvas();
+    if (!canvas) return;
+    const range = canvasMentionRange(canvas, captureOf(hit));
+    if (!range) return;
+    savedSmartAnchor = { ...range, docId: parseDocPath(location.pathname)?.id || "" };
+  }
   function canvasMentionRange(canvas, captured) {
     const text = cleanText(captured?.text);
     const selection = canvas.selection?.multiSelection;
@@ -1014,11 +1032,12 @@
     if (canvasText(store.title).slice(start, end) !== text) return null;
     return { store, start, end, text };
   }
-  function insertCanvasLink(canvas, captured, url, title) {
-    const range = canvasMentionRange(canvas, captured);
+  function insertCanvasLink(canvas, captured, url, title, allowRestore) {
+    const range = canvasMentionRange(canvas, captured) || (allowRestore ? restoredCanvasRange() : null);
     if (!range) return false;
     const { store, start, end } = range;
     const name = title || url;
+    savedSmartAnchor = null;
     canvas.trigger.endTrigger();
     let quoted = false;
     try {
@@ -1107,6 +1126,7 @@
     rememberMention(hit);
     mentionActive = true;
     cacheNativeItems();
+    rememberSmartAnchor(hit);
     dispatchMention({
       active: true,
       query: hit.query,
@@ -1322,11 +1342,12 @@
     const url = String(detail.url || "").trim();
     const title = String(detail.title || "").trim();
     if (!parseDocUrl(url)) return;
+    const pointerPick = detail.pick === "pointer";
     const typed = mentionTarget();
-    if (typed?.melo && !selectMeloMention(typed)) return;
+    if (typed?.melo && !selectMeloMention(typed, pointerPick)) return;
     const canvas = typed?.melo ? null : smartCanvas();
     if (canvas) {
-      if (!insertCanvasLink(canvas, typed, url, title)) return;
+      if (!insertCanvasLink(canvas, typed, url, title, pointerPick)) return;
     } else {
       if (typed && !typed.melo) {
         armMention(typed, false);
@@ -1344,7 +1365,7 @@
     mentionActive = false;
     dispatchMention({ active: false });
   }
-  window.__WECOM_BETTER__ = "1.1.9";
+  window.__WECOM_BETTER__ = "1.1.10";
   document.addEventListener(HELLO_EVENT, publish);
   document.addEventListener(WEB_LAYOUT_EVENT, onWebLayoutMessage);
   document.addEventListener(INSERT_DOC_EVENT, onInsertDoc);

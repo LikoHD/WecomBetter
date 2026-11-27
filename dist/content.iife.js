@@ -2674,7 +2674,7 @@
     row.addEventListener("click", function(event) {
       event.preventDefault();
       event.stopPropagation();
-      choose(index);
+      choose(index, "pointer");
     });
   }
   function renderPeople(startIndex) {
@@ -3039,14 +3039,14 @@
     event.preventDefault();
     event.stopImmediatePropagation();
     if (!row) return;
-    choose(Number(row.dataset.index));
+    choose(Number(row.dataset.index), "pointer");
   }
   function installMentionPointerGuard() {
     ["pointerdown", "mousedown", "click"].forEach(function(type) {
       window.addEventListener(type, onMentionPointer, true);
     });
   }
-  function choose(index) {
+  function choose(index, via) {
     const now = Date.now();
     if (now - chooseStamp < 350) return;
     const row = rows()[index];
@@ -3059,7 +3059,8 @@
           detail: {
             source: MSG_SOURCE,
             kind: row.person.kind,
-            label: row.person.label
+            label: row.person.label,
+            pick: via === "pointer" ? "pointer" : ""
           }
         })
       );
@@ -3073,7 +3074,8 @@
         detail: {
           source: MSG_SOURCE,
           url: row.doc.url,
-          title: row.doc.title || ""
+          title: row.doc.title || "",
+          pick: via === "pointer" ? "pointer" : ""
         }
       })
     );
@@ -3113,7 +3115,7 @@
     } else if (event.key === "Enter" && !event.isComposing) {
       event.preventDefault();
       event.stopPropagation();
-      if (ui3.active >= 0) choose(ui3.active);
+      if (ui3.active >= 0) choose(ui3.active, "key");
     } else if (event.key === "Escape") {
       ui3.dismissed = true;
       close();

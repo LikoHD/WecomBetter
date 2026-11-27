@@ -43,6 +43,11 @@ async function insert(page) {
     detail: { source: 'wecom-better', url, title: '标题 & <测试>' },
   })), url);
 }
+async function insertByPointer(page) {
+  await page.evaluate(url => document.dispatchEvent(new CustomEvent('wecom-better:insert-doc', {
+    detail: { source: 'wecom-better', url, title: '标题 & <测试>', pick: 'pointer' },
+  })), url);
+}
 
 test('canvas replaces the entire model keyword using native paste after focus moves to the panel', async ({ page }) => {
   await openCanvas(page);
@@ -247,6 +252,19 @@ for (const change of ['text', 'caret', 'range']) {
   });
 }
 
+test('canvas recovers a moved model caret for a pointer pick', async ({ page }) => {
+  await openCanvas(page);
+  await page.evaluate(() => document.dispatchEvent(new Event('selectionchange')));
+  await page.waitForTimeout(50);
+  await page.evaluate(() => {
+    document.getElementById('other').focus();
+    pad.editor._state.selection.gcpRange.gcpBegin = 10;
+  });
+  await insertByPointer(page);
+  expect(await page.evaluate(() => text)).toBe('前文 [文档链接] 后文\r');
+  expect((await page.evaluate(() => calls))[0]).toMatchObject({ range: { gcpBegin: 3, len: 3 } });
+});
+
 const pickDocs = [
   { doc_id: 'first-document', doc_url: 'https://doc.weixin.qq.com/smartpage/first-document', name: '输入一' },
   { doc_id: 'second-document', doc_url: 'https://doc.weixin.qq.com/doc/second-document', name: '输入二' },
@@ -294,6 +312,19 @@ test('person pick still works after the editor closes the native panel', async (
   await page.evaluate(() => document.getElementById('native-at').remove());
   await page.locator('#wxdoc-mention-docs .wxmd-item').click();
   expect(await page.evaluate(() => window.nativePicked)).toBe('张三');
+});
+
+test('smart canvas recovers a moved model selection for a pointer pick', async ({ page }) => {
+  await openSmartCanvas(page);
+  await page.evaluate(() => document.dispatchEvent(new Event('selectionchange')));
+  await page.waitForTimeout(50);
+  await page.evaluate(() => {
+    const selection = __getInstance('TextSelectionStore').multiSelection;
+    selection.start.index = 2;
+    selection.end.index = 2;
+  });
+  await insertByPointer(page);
+  await expect.poll(() => callTypes(page)).toEqual(['endTrigger', 'insert', 'update']);
 });
 
 test('smart canvas inserts the doc picked with arrow keys and Enter', async ({ page }) => {
