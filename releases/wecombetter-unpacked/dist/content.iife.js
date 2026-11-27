@@ -1386,15 +1386,24 @@
 
   // src/editing.js
   var EDIT_IDLE_MS = 500;
+  var UI_IDLE_MS = 1500;
   function editorInput(target) {
     const el = target?.nodeType === 1 ? target : target?.parentElement;
     if (!el || el.closest?.("[id^='wxdoc-'], #wxov-float-layer")) return false;
     if (el.id === "melo-hidden-editor") return true;
     return Boolean(el.isContentEditable && el.closest?.("#root-editable, #sc-page-content, .surface"));
   }
+  function isEditorFocused() {
+    const el = document.activeElement;
+    if (!el || el.nodeType !== 1) return false;
+    if (el.closest?.("[id^='wxdoc-'], #wxov-float-layer")) return false;
+    if (el.id === "melo-hidden-editor") return true;
+    return Boolean(el.isContentEditable && el.closest?.("#root-editable, #sc-page-content, .surface"));
+  }
   function watchEditing({ onIdle, onEdit } = {}) {
     let composing = false;
     let until = 0;
+    let lastAt = 0;
     let timer = 0;
     function scheduleIdle() {
       window.clearTimeout(timer);
@@ -1415,7 +1424,8 @@
       }
       if (event.type === "compositionstart") composing = true;
       if (event.type === "compositionend" || event.type === "focusout") composing = false;
-      until = Date.now() + EDIT_IDLE_MS;
+      lastAt = Date.now();
+      until = lastAt + EDIT_IDLE_MS;
       onEdit?.();
       scheduleIdle();
     }
@@ -1424,6 +1434,16 @@
     return {
       isEditing() {
         return composing || Date.now() < until;
+      },
+      // 距离最后一次正文输入过去了多久；从未输入过返回 Infinity。
+      idleFor() {
+        return lastAt ? Date.now() - lastAt : Infinity;
+      },
+      hasEdited() {
+        return lastAt > 0;
+      },
+      isFocused() {
+        return isEditorFocused();
       },
       dispose() {
         window.clearTimeout(timer);
@@ -1444,12 +1464,27 @@
     inset: null,
     deferred: null
   };
+  var deferTimer = 0;
+  function flushDeferred() {
+    if (!ui2.deferred) return;
+    const deferred = ui2.deferred;
+    ui2.deferred = null;
+    if (parseDocPath(location.pathname)?.id === deferred.docId) renderDocMeta(deferred.meta);
+  }
   var editing = watchEditing({
     onIdle() {
       if (!ui2.deferred) return;
-      const deferred = ui2.deferred;
-      ui2.deferred = null;
-      if (parseDocPath(location.pathname)?.id === deferred.docId) renderDocMeta(deferred.meta);
+      const wait = UI_IDLE_MS - editing.idleFor();
+      if (wait > 0) {
+        if (!deferTimer) {
+          deferTimer = window.setTimeout(function() {
+            deferTimer = 0;
+            flushDeferred();
+          }, wait);
+        }
+        return;
+      }
+      flushDeferred();
     }
   });
   var CANVAS_GAP = 8;
@@ -1682,7 +1717,7 @@
   }
   function placeDocMeta(root) {
     if (!root) return false;
-    if (editing.isEditing()) return false;
+    if (editing.isEditing() || editing.idleFor() < UI_IDLE_MS) return false;
     const kind = parseDocPath(location.pathname)?.kind || "";
     if (kind === "smartpage") {
       const title2 = findSmartTitle();
@@ -1838,6 +1873,8 @@
     ui2.parts = null;
     ui2.inset = null;
     ui2.deferred = null;
+    window.clearTimeout(deferTimer);
+    deferTimer = 0;
   }
   function renderDocMeta(meta) {
     if (!isDocDetailPage()) {
@@ -1845,7 +1882,7 @@
       return;
     }
     const docId = parseDocPath(location.pathname)?.id || "";
-    if (editing.isEditing()) {
+    if (editing.isEditing() || editing.idleFor() < UI_IDLE_MS) {
       const previous = ui2.deferred?.docId === docId ? ui2.deferred.meta : null;
       ui2.deferred = { docId, meta: mergeMeta(previous, meta) };
       return;
@@ -2459,6 +2496,7 @@
   var mounted = false;
   var guardOn = false;
   var guardWait = false;
+  var keysBound = false;
   var paintedPeople = "";
   var paintedDocs = "";
   var ignorePeopleKey = "";
@@ -2806,6 +2844,7 @@
     const root = ui3.root;
     const visible = Boolean(ui3.open && root && root.classList.contains("is-in"));
     ui3.open = false;
+    bindPanelKeys(false);
     if (!root) return;
     if (!visible) {
       root.classList.remove("is-in", "is-out");
@@ -2890,6 +2929,7 @@
     window.clearTimeout(ui3.closeTimer);
     ui3.closeTimer = 0;
     ui3.open = true;
+    bindPanelKeys(true);
     ui3.root.classList.remove("is-out");
     ui3.root.style.pointerEvents = "auto";
     ui3.root.style.visibility = "visible";
@@ -3031,6 +3071,15 @@
       current.scrollIntoView({ block: "nearest" });
     }
   }
+  function bindPanelKeys(on) {
+    if (on && !keysBound) {
+      document.addEventListener("keydown", onKeyDown2, true);
+      keysBound = true;
+    } else if (!on && keysBound) {
+      document.removeEventListener("keydown", onKeyDown2, true);
+      keysBound = false;
+    }
+  }
   function onKeyDown2(event) {
     if (!ui3.open) return;
     if (event.isComposing || event.keyCode === 229) return;
@@ -3098,11 +3147,11 @@
   }
   function unmountMention() {
     close();
+    bindPanelKeys(false);
     ui3.dismissed = false;
     setMentionGuard(false);
     if (mounted) {
       document.removeEventListener(MENTION_EVENT, onMention);
-      document.removeEventListener("keydown", onKeyDown2, true);
       mounted = false;
     }
     paintedPeople = "";
@@ -3118,7 +3167,6 @@
     if (mounted) return;
     mounted = true;
     document.addEventListener(MENTION_EVENT, onMention);
-    document.addEventListener("keydown", onKeyDown2, true);
     fetchRecent().catch(function() {
     });
   }
@@ -4111,6 +4159,7 @@ ${v.avatar}`).join("|")}#${viewers.length}/${total}`;
   var applyRetryTimer = 0;
   var lastWebLayoutSent = null;
   var pendingApply = false;
+  var quietTimer = 0;
   var editing2 = watchEditing({
     onIdle() {
       if (!extensionAlive()) return;
@@ -4118,6 +4167,26 @@ ${v.avatar}`).join("|")}#${viewers.length}/${total}`;
       else onLayout();
     }
   });
+  function scheduleQuiet(delay) {
+    if (quietTimer) return;
+    quietTimer = window.setTimeout(function() {
+      quietTimer = 0;
+      if (!extensionAlive()) return;
+      if (waitForQuiet()) return;
+      if (pendingApply) {
+        pendingApply = false;
+        apply();
+        return;
+      }
+      onLayout();
+    }, Math.max(80, delay));
+  }
+  function waitForQuiet() {
+    const idle = editing2.idleFor();
+    if (!editing2.isEditing() && idle >= UI_IDLE_MS) return false;
+    scheduleQuiet(idle >= UI_IDLE_MS ? 80 : UI_IDLE_MS - idle);
+    return true;
+  }
   function syncWebLayout() {
     const enabled = features.webLayout !== false;
     if (enabled === lastWebLayoutSent) return;
@@ -4139,7 +4208,7 @@ ${v.avatar}`).join("|")}#${viewers.length}/${total}`;
   }
   function apply() {
     if (!extensionAlive()) return;
-    if (editing2.isEditing()) {
+    if (waitForQuiet()) {
       pendingApply = true;
       return;
     }
@@ -4266,7 +4335,7 @@ ${v.avatar}`).join("|")}#${viewers.length}/${total}`;
     apply();
   }
   function onLayout() {
-    if (editing2.isEditing()) return;
+    if (waitForQuiet()) return;
     const page = currentPageKey();
     if (lastPageKey && lastPageKey !== page) {
       apply();

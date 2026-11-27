@@ -28,6 +28,7 @@ const MORE_ICON =
 let mounted = false;
 let guardOn = false;
 let guardWait = false;
+let keysBound = false;
 let paintedPeople = "";
 let paintedDocs = "";
 let ignorePeopleKey = "";
@@ -414,6 +415,8 @@ function close() {
   const root = ui.root;
   const visible = Boolean(ui.open && root && root.classList.contains("is-in"));
   ui.open = false;
+  // 面板收起后不再占用 document 的捕获阶段 keydown，把普通打字完全还给编辑器。
+  bindPanelKeys(false);
   if (!root) return;
   if (!visible) {
     root.classList.remove("is-in", "is-out");
@@ -505,6 +508,7 @@ function openPanel(resetPin) {
   window.clearTimeout(ui.closeTimer);
   ui.closeTimer = 0;
   ui.open = true;
+  bindPanelKeys(true);
   ui.root.classList.remove("is-out");
   ui.root.style.pointerEvents = "auto";
   ui.root.style.visibility = "visible";
@@ -660,6 +664,17 @@ function move(step) {
   }
 }
 
+// 只在提及面板真正打开时挂 document 级 keydown；关闭后立即摘掉。
+function bindPanelKeys(on) {
+  if (on && !keysBound) {
+    document.addEventListener("keydown", onKeyDown, true);
+    keysBound = true;
+  } else if (!on && keysBound) {
+    document.removeEventListener("keydown", onKeyDown, true);
+    keysBound = false;
+  }
+}
+
 function onKeyDown(event) {
   if (!ui.open) return;
   if (event.isComposing || event.keyCode === 229) return;
@@ -731,11 +746,11 @@ function ensureRoot() {
 
 export function unmountMention() {
   close();
+  bindPanelKeys(false);
   ui.dismissed = false;
   setMentionGuard(false);
   if (mounted) {
     document.removeEventListener(MENTION_EVENT, onMention);
-    document.removeEventListener("keydown", onKeyDown, true);
     mounted = false;
   }
   paintedPeople = "";
@@ -752,6 +767,5 @@ export function mountMention() {
   if (mounted) return;
   mounted = true;
   document.addEventListener(MENTION_EVENT, onMention);
-  document.addEventListener("keydown", onKeyDown, true);
   fetchRecent().catch(function () {});
 }

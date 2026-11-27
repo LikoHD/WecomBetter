@@ -102,3 +102,119 @@ test("production MAIN defers scans and cancels automatic layout changes after ed
   expect(await page.evaluate(() => reads)).toBeGreaterThan(0);
   expect(await page.evaluate(() => switches)).toEqual([8]);
 });
+
+test("typing keeps the editor idle window separate from the plugin UI quiet window", async ({ page }) => {
+  await openCanvas(page);
+  await page.evaluate(() => {
+    window.watcher = editingTest.watchEditing({});
+    document.getElementById("melo-hidden-editor").focus();
+  });
+  expect(await page.evaluate(() => watcher.isFocused())).toBe(true);
+  expect(await page.evaluate(() => Number.isFinite(watcher.idleFor()))).toBe(false);
+  expect(await page.evaluate(() => watcher.hasEdited())).toBe(false);
+
+  await page.keyboard.type("### ");
+  const during = await page.evaluate(() => ({ editing: watcher.isEditing(), edited: watcher.hasEdited(), idle: watcher.idleFor() }));
+  expect(during).toMatchObject({ editing: true, edited: true });
+  expect(during.idle).toBeLessThan(500);
+
+  await page.waitForTimeout(700);
+  expect(await page.evaluate(() => watcher.isEditing())).toBe(false);
+  // The editor is committed, but the plugin must still wait before touching the document.
+  expect(await page.evaluate(() => watcher.idleFor())).toBeLessThan(1500);
+  expect(await page.evaluate(() => watcher.idleFor())).toBeGreaterThan(500);
+
+  await page.locator("#search-input").focus();
+  expect(await page.evaluate(() => watcher.isFocused())).toBe(false);
+});
+
+test("production MAIN re-fires a merged markdown burst as its own space notification", async ({ page }) => {
+  await openCanvas(page);
+  await page.evaluate(() => {
+    window.mdData = [];
+    window.converted = false;
+    window.poolText = "";
+    class EditorNotification {
+      constructor(type, data) { this.type = type; this.data = data; }
+    }
+    window.EditorNotification = EditorNotification;
+    const listeners = {};
+    window.pad = { editor: {
+      _state: {
+        selection: { gcpRange: { gcpBegin: 0, len: 0 } },
+        getTextStream: () => ({ textPool: { subText: (start, len) => poolText.slice(start, start + len) } }),
+      },
+      on(type, fn) { (listeners[type] || (listeners[type] = [])).push(fn); },
+      fire(notification) { (listeners[notification.type] || []).forEach((fn) => fn(notification)); },
+    } };
+    pad.editor.on("on_input", (notification) => {
+      mdData.push(notification.data);
+      // 模拟 MarkdownHandler：只有独立空格那一拍才会解析。
+      if (notification.data === " ") converted = true;
+    });
+    document.getElementById("melo-hidden-editor").focus();
+  });
+  await page.addScriptTag({ path: path.join(repo, "dist/page-bridge.iife.js") });
+  await page.waitForTimeout(100);
+
+  async function fire(payload, model) {
+    await page.evaluate(({ payload, model }) => {
+      mdData.length = 0;
+      poolText = model;
+      pad.editor._state.selection.gcpRange = { gcpBegin: model.length, len: 0 };
+      pad.editor.fire(new EditorNotification("on_input", payload));
+    }, { payload, model });
+    return page.evaluate(() => mdData);
+  }
+
+  expect(await fire("### ", "### ")).toEqual(["### ", " "]);
+  expect(await page.evaluate(() => converted)).toBe(true);
+  expect(await fire("- ", "- ")).toEqual(["- ", " "]);
+
+  // 中文输入法下空格可能是全角（U+3000）；同样补发半角空格让解析器接手。
+  expect(await fire("###　", "###　")).toEqual(["###　", " "]);
+  // 标记已经先落地，全角空格单独一拍时也要能补发。
+  expect(await fire("　", "###　")).toEqual(["　", " "]);
+
+  expect(await fire(" ", "text ")).toEqual([" "]);
+  expect(await fire("hello ", "hello ")).toEqual(["hello "]);
+  expect(await fire("###", "###")).toEqual(["###"]);
+  // 普通正文里的全角空格不能被误判成 Markdown。
+  expect(await fire("　", "测试　")).toEqual(["　"]);
+});
+
+test("production MAIN waits for the quiet window and never switches layout while typing", async ({ page }) => {
+  await openCanvas(page);
+  await page.evaluate(() => {
+    window.switches = [];
+    window.snapshots = 0;
+    document.addEventListener("wecom-better:snapshot", () => snapshots++);
+    window.pad = { editor: {
+      _layoutTypeManager: {
+        currentLayoutType: 2,
+        switchTo(value) { switches.push(value); this.currentLayoutType = value; },
+      },
+      _state: { _dataEngine: { dataStream: { textPool: {
+        size: () => 20,
+        subText() { return "普通文档没有引用的正文"; },
+      } } } },
+    } };
+    document.getElementById("melo-hidden-editor").focus();
+  });
+  await page.addScriptTag({ path: path.join(repo, "dist/page-bridge.iife.js") });
+  await page.waitForTimeout(200);
+  await page.evaluate(() => {
+    // 编辑器稍后把用户的旧偏好恢复成连页，模拟真实启动过程。
+    pad.editor._layoutTypeManager.currentLayoutType = 2;
+    switches.length = 0;
+    snapshots = 0;
+  });
+
+  await page.keyboard.type("### ", { delay: 40 });
+  await page.waitForTimeout(800);
+  expect(await page.evaluate(() => snapshots)).toBe(0);
+  expect(await page.evaluate(() => switches)).toEqual([]);
+
+  await expect.poll(() => page.evaluate(() => snapshots), { timeout: 4000 }).toBeGreaterThan(0);
+  expect(await page.evaluate(() => switches)).toEqual([]);
+});

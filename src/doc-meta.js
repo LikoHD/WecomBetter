@@ -1,5 +1,5 @@
 import { asMs, fetchCreatorAvatar } from "./search.js";
-import { watchEditing } from "./editing.js";
+import { watchEditing, UI_IDLE_MS } from "./editing.js";
 import { DOC_META_ROOT_ID, FLOAT_LAYER_ID, copyText, isDocDetailPage, parseDocPath } from "./shared.js";
 
 const ui = {
@@ -14,12 +14,30 @@ const ui = {
   deferred: null,
 };
 
+let deferTimer = 0;
+
+function flushDeferred() {
+  if (!ui.deferred) return;
+  const deferred = ui.deferred;
+  ui.deferred = null;
+  if (parseDocPath(location.pathname)?.id === deferred.docId) renderDocMeta(deferred.meta);
+}
+
 const editing = watchEditing({
   onIdle() {
     if (!ui.deferred) return;
-    const deferred = ui.deferred;
-    ui.deferred = null;
-    if (parseDocPath(location.pathname)?.id === deferred.docId) renderDocMeta(deferred.meta);
+    // 输入停 500ms 只是编辑器提交完，插件还要再等一段安静期才动标题附近的节点。
+    const wait = UI_IDLE_MS - editing.idleFor();
+    if (wait > 0) {
+      if (!deferTimer) {
+        deferTimer = window.setTimeout(function () {
+          deferTimer = 0;
+          flushDeferred();
+        }, wait);
+      }
+      return;
+    }
+    flushDeferred();
   },
 });
 
@@ -300,7 +318,7 @@ function alignSmartpage(root, title) {
 
 export function placeDocMeta(root) {
   if (!root) return false;
-  if (editing.isEditing()) return false;
+  if (editing.isEditing() || editing.idleFor() < UI_IDLE_MS) return false;
   const kind = parseDocPath(location.pathname)?.kind || "";
   if (kind === "smartpage") {
     const title = findSmartTitle();
@@ -479,6 +497,8 @@ export function unmountDocMeta() {
   ui.parts = null;
   ui.inset = null;
   ui.deferred = null;
+  window.clearTimeout(deferTimer);
+  deferTimer = 0;
 }
 
 export function renderDocMeta(meta) {
@@ -489,7 +509,8 @@ export function renderDocMeta(meta) {
 
   const docId = parseDocPath(location.pathname)?.id || "";
   // 头像请求的异步回调也会直接渲染，不能绕过 content.js 的输入保护。
-  if (editing.isEditing()) {
+  // 和正文采集一样，等插件安静期过去再动标题附近的节点。
+  if (editing.isEditing() || editing.idleFor() < UI_IDLE_MS) {
     const previous = ui.deferred?.docId === docId ? ui.deferred.meta : null;
     ui.deferred = { docId, meta: mergeMeta(previous, meta) };
     return;

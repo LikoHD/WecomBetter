@@ -1,5 +1,5 @@
 import { placeDocMeta, renderDocMeta, unmountDocMeta } from "./doc-meta.js";
-import { watchEditing } from "./editing.js";
+import { watchEditing, UI_IDLE_MS } from "./editing.js";
 import {
   currentPageKey,
   footerLayoutReady,
@@ -55,6 +55,7 @@ let lastPageKey = "";
 let applyRetryTimer = 0;
 let lastWebLayoutSent = null;
 let pendingApply = false;
+let quietTimer = 0;
 const editing = watchEditing({
   onIdle() {
     if (!extensionAlive()) return;
@@ -62,6 +63,31 @@ const editing = watchEditing({
     else onLayout();
   },
 });
+
+// 编辑器在输入后 500ms 完成提交，但此时再插/挪正文附近的节点仍可能和下一次按键抢任务；
+// 统一把 UI 更新推迟到插件自己的安静期之后。期间任何新输入都会重新计时。
+function scheduleQuiet(delay) {
+  if (quietTimer) return;
+  quietTimer = window.setTimeout(function () {
+    quietTimer = 0;
+    if (!extensionAlive()) return;
+    // 安静期到点时用户可能又开始打字；这一拍绝不能在输入事务里动正文附近的 DOM。
+    if (waitForQuiet()) return;
+    if (pendingApply) {
+      pendingApply = false;
+      apply();
+      return;
+    }
+    onLayout();
+  }, Math.max(80, delay));
+}
+
+function waitForQuiet() {
+  const idle = editing.idleFor();
+  if (!editing.isEditing() && idle >= UI_IDLE_MS) return false;
+  scheduleQuiet(idle >= UI_IDLE_MS ? 80 : UI_IDLE_MS - idle);
+  return true;
+}
 
 // 把「默认 Web 版式」开关状态告诉 MAIN（chrome.storage 只在 isolated 侧可读）。
 // 只对画布文档生效的判断放在 MAIN，这里只管把开关值传过去。
@@ -88,7 +114,7 @@ function pageContentReady() {
 
 function apply() {
   if (!extensionAlive()) return;
-  if (editing.isEditing()) {
+  if (waitForQuiet()) {
     pendingApply = true;
     return;
   }
@@ -242,7 +268,7 @@ function onSnapshot(event) {
 }
 
 function onLayout() {
-  if (editing.isEditing()) return;
+  if (waitForQuiet()) return;
   const page = currentPageKey();
   if (lastPageKey && lastPageKey !== page) {
     apply();

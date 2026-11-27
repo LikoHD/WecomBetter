@@ -70,6 +70,19 @@ test('canvas ignores transient DOM input and reads committed text after the mode
   expect(await page.evaluate(() => mentions.some(m => m.query === '临时'))).toBe(false);
 });
 
+test("canvas collapses the model selection when the paste entry rejects the insert", async ({ page }) => {
+  await openCanvas(page);
+  await page.evaluate(() => {
+    acceptPaste = false;
+    document.getElementById('other').focus();
+  });
+  await insert(page);
+  // 粘贴被拒后不能留下非折叠选区，否则下一次按键会把 @ 关键字整段替换掉。
+  expect(await page.evaluate(() => ({ ...pad.editor._state.selection.gcpRange }))).toEqual({ gcpBegin: 6, len: 0 });
+  expect(await page.evaluate(() => text)).toBe('前文 @输入 后文\r');
+  expect(await page.evaluate(() => calls.length)).toBe(1);
+});
+
 for (const change of ['caret', 'text', 'document', 'range', 'permission']) {
   test(`canvas does not paste into a stale or rejected target: ${change}`, async ({ page }) => {
     await openCanvas(page);

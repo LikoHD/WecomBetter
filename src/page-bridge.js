@@ -2,7 +2,7 @@
  * MAIN world 源码（构建成 IIFE）。
  * 采集页面对象并派发快照，不画 UI，不碰 chrome.*。
  */
-import { watchEditing } from "./editing.js";
+import { watchEditing, UI_IDLE_MS } from "./editing.js";
 import {
   CREATE_PLUS_ID,
   DOC_META_ROOT_ID,
@@ -38,16 +38,21 @@ import {
 
 let primed = false;
 let tickTimer = 0;
+let snapshotTimer = 0;
+let pendingSnapshot = null;
 let hooked = false;
 let hookedEditor = false;
 let webLayoutEnabled = true;
 let webLayoutDocId = "";
 let webLayoutUntil = 0;
 let webLayoutEditedDocId = "";
+let webLayoutAttemptAt = 0;
 
 const editing = watchEditing({
   onIdle: schedulePublish,
   onEdit() {
+    // 编辑器对象可能被重建（例如切版式）；每次按键先确认 Markdown 兜底钩子还挂着。
+    hookMarkdownGuard();
     const path = parseDocPath(location.pathname);
     if (path?.kind !== "doc") return;
     webLayoutEditedDocId = path.id;
@@ -184,6 +189,85 @@ function hookEditorUpdates() {
   listenTarget(xEditor?.dataCore, ["update", "change", "transaction"], schedulePublish);
 }
 
+// 桌面端隐藏输入框会把「###」/「-」和紧随的空格合并成一次 on_input（编辑器自己的
+// 0ms flush 被上一拍输入/渲染拖住时就会发生）。MarkdownHandler 只认以空格开头的那一拍，
+// 合并后的 "### " 会被静默跳过，而且不会补转。文档已经收下这整段文字，模型里的段落
+// 前缀是对的；这里只补发一次纯空格 on_input，让编辑器自己的解析器重新跑一遍。
+// 中文输入法下空格还可能是全角（U+3000）或不断行空格：它们同样不以 " " 开头，
+// 但段末字符仍是空格，解析器排除段末字符后照样能匹配，所以一并补发。
+const MD_TOKEN_RE = /^\t*(#{1,6}|[-*+]|```|---|\*\*\*)$/;
+const MD_SPACE_CHARS = new Set([" ", "\u00a0", "\u3000"]);
+const MD_PARAGRAPH_RE = /^\t*(#{1,6}|[-*+]|```|---|\*\*\*)[\s\u00a0\u3000]$/;
+let mdGuardBootTries = 0;
+
+// \u53ea\u5728\u201c\u6a21\u578b\u91cc\u7684\u5f53\u524d\u6bb5\u843d\u786e\u5b9e\u662f\u4e00\u4e2a Markdown \u6807\u8bb0 + \u7a7a\u683c\u201d\u65f6\u624d\u8865\u53d1\u3002
+// \u8fd9\u6837\u666e\u901a\u5168\u89d2\u7a7a\u683c/\u8fde\u7eed\u7a7a\u683c\u4e0d\u4f1a\u88ab\u8bef\u5224\u6210 Markdown\uff0c\u4e5f\u4e0d\u4f1a\u7ed9\u7f16\u8f91\u5668\u591a\u9001 on_input\u3002
+function markdownParagraphLine(editor) {
+  try {
+    const state = editor?._state;
+    const range = state?.selection?.gcpRange;
+    const pool = state?.getTextStream?.()?.textPool;
+    if (!range || Number(range.len) !== 0 || !pool || typeof pool.subText !== "function") return null;
+    const end = Number(range.gcpBegin);
+    if (!Number.isFinite(end) || end <= 0) return null;
+    const from = Math.max(0, end - 64);
+    const text = String(pool.subText(from, end - from) || "");
+    return text.split(/[\u0000-\u001f]/).pop() || "";
+  } catch {
+    return null;
+  }
+}
+
+function hookMarkdownGuard() {
+  const editor = window.pad?.editor || window.xEditor;
+  if (!editor || typeof editor.fire !== "function") return false;
+  if (editor.__wxwbMdGuard) return true;
+  const raw = editor.fire;
+  try {
+    editor.fire = function (notification) {
+      const result = raw.apply(this, arguments);
+      try {
+        const type = notification?.type;
+        const data = notification?.data;
+        if (type === "on_input" && typeof data === "string" && data.length > 0) {
+          const last = data.slice(-1);
+          if (MD_SPACE_CHARS.has(last)) {
+            const prefix = data.slice(0, -1);
+            // 两种情况：前缀是 Markdown 标记且被合并进同一拍；或者单独一个非半角空格。
+            const merged = prefix.length > 0 && MD_TOKEN_RE.test(prefix);
+            const lone = data.length === 1 && last !== " ";
+            if (merged || lone) {
+              const line = markdownParagraphLine(editor);
+              // 拿不到模型时退回 payload 判断（至少覆盖合并的那一种）。
+              if (line === null ? merged : MD_PARAGRAPH_RE.test(line)) {
+                let retry = { type, data: " " };
+                const Ctor = notification.constructor;
+                if (typeof Ctor === "function" && Ctor !== Object) retry = new Ctor(type, " ");
+                raw.call(this, retry);
+              }
+            }
+          }
+        }
+      } catch {
+        /* 编辑器内部对象变了：放弃补发，不影响原文 */
+      }
+      return result;
+    };
+  } catch {
+    return false;
+  }
+  editor.__wxwbMdGuard = true;
+  return true;
+}
+
+// 编辑器对象可能晚于 content script 就绪；只在启动阶段轻量探测，挂上就停。
+function bootstrapMarkdownGuard() {
+  if (hookMarkdownGuard()) return;
+  if (mdGuardBootTries >= 20) return;
+  mdGuardBootTries += 1;
+  window.setTimeout(bootstrapMarkdownGuard, 250);
+}
+
 function revealNativePanel() {
   document.documentElement.classList.remove(SILENT_PANEL_CLASS);
 }
@@ -211,7 +295,8 @@ function primeViewersIfNeeded() {
   }
   if (primed) return;
   // 加载成员面板需要模拟点击，不能在打字或输入法选词时抢走编辑上下文。
-  if (editing.isEditing()) {
+  // 停止输入后也再让一段路：模拟点击会碰原生控件，必须避开输入收尾和下一次按键。
+  if (editing.isEditing() || editing.idleFor() < UI_IDLE_MS) {
     window.setTimeout(primeViewersIfNeeded, 600);
     return;
   }
@@ -507,7 +592,9 @@ function applyWebLayoutIfNeeded() {
   if (!webLayoutEnabled) return;
   const path = parseDocPath(location.pathname);
   if (!path || path.kind !== "doc") return;
-  if (editing.isEditing() || webLayoutEditedDocId === path.id) return;
+  // 打字期间绝不切版式：switchTo 会重建画布视图，必须等用户停手并且超过插件的安静期。
+  if (editing.isEditing() || editing.idleFor() < UI_IDLE_MS) return;
+  if (webLayoutEditedDocId === path.id) return;
   if (webLayoutDocId !== path.id) {
     webLayoutDocId = path.id;
     webLayoutUntil = Date.now() + WEB_LAYOUT_WINDOW_MS;
@@ -517,6 +604,10 @@ function applyWebLayoutIfNeeded() {
     webLayoutUntil = Math.min(webLayoutUntil, Date.now() + WEB_LAYOUT_SETTLE_MS);
     return;
   }
+  // 编辑器恢复本地偏好可能要试几次；两次尝试之间留出完整一轮重排时间，
+  // 避免 switchTo 还没落地又叠一次，把编辑器的输入状态一起打乱。
+  if (Date.now() - webLayoutAttemptAt < WEB_LAYOUT_SETTLE_MS) return;
+  webLayoutAttemptAt = Date.now();
   const ltm = window.pad?.editor?._layoutTypeManager;
   if (!ltm || typeof ltm.switchTo !== "function") return;
   try {
@@ -613,35 +704,51 @@ function collectDocTitle() {
 
 function publish() {
   // 等原生输入事务和 IME 提交完成，再扫描文本流、布局树和刷新附加 UI。
+  // 500ms 只是编辑器自己的提交窗口；插件再等长一点，避免下一次按键正好落在这轮扫描里。
   if (editing.isEditing()) return;
+  const idle = editing.idleFor();
+  if (idle < UI_IDLE_MS) {
+    schedulePublish(UI_IDLE_MS - idle);
+    return;
+  }
   hookRuntimeUpdates();
   hookEditorUpdates();
+  hookMarkdownGuard();
   applyWebLayoutIfNeeded();
   const viewers = collectViewers() || [];
   const total = collectTotalCount(viewers.length);
   if (viewers.length) primed = true;
-  document.dispatchEvent(
-    new CustomEvent(SNAPSHOT_EVENT, {
-      bubbles: true,
-      detail: {
-        source: MSG_SOURCE,
-        viewers,
-        total,
-        refs: collectRefDocs(),
-        docMeta: collectDocMeta(viewers),
-        docTitle: collectDocTitle(),
-        path: `${location.pathname}${location.search}`,
-      },
-    })
-  );
+  queueSnapshot({
+    source: MSG_SOURCE,
+    viewers,
+    total,
+    refs: collectRefDocs(),
+    docMeta: collectDocMeta(viewers),
+    docTitle: collectDocTitle(),
+    path: `${location.pathname}${location.search}`,
+  });
 }
 
-function schedulePublish() {
+// 采集和 UI 更新拆成两个任务：采集任务结束后把下一拍让给编辑器，
+// 先让隐藏输入框把这一拍的字符 flush 掉，再执行 content 侧的 DOM/布局更新。
+function queueSnapshot(detail) {
+  pendingSnapshot = detail;
+  if (snapshotTimer) return;
+  snapshotTimer = window.setTimeout(function () {
+    snapshotTimer = 0;
+    const next = pendingSnapshot;
+    pendingSnapshot = null;
+    if (!next) return;
+    document.dispatchEvent(new CustomEvent(SNAPSHOT_EVENT, { bubbles: true, detail: next }));
+  }, 0);
+}
+
+function schedulePublish(delay = 80) {
   if (tickTimer) return;
   tickTimer = window.setTimeout(function () {
     tickTimer = 0;
     publish();
-  }, 80);
+  }, Math.max(80, delay));
 }
 
 function textOf(el) {
@@ -734,6 +841,7 @@ let savedMention = null;
 let forgetMentionTimer = 0;
 let meloCaretTimer = 0;
 let meloModelTimer = 0;
+let mentionQueryUntil = 0;
 let lastMeloCaret = "";
 
 function mentionFromText(node, offset) {
@@ -833,6 +941,21 @@ function selectMeloMention(captured) {
   const range = located.melo.state.selection?.gcpRange;
   if (range?.gcpBegin !== located.start || range.len !== located.len) return null;
   return located.melo;
+}
+
+// 粘贴入口可能因为权限/只读直接拒绝。只要模型里还留着非折叠选区，
+// 下一次按键就会把整段 @ 关键字替换掉；插入结束必须把光标收成 caret。
+function collapseMeloCaret() {
+  const melo = meloEditor(false);
+  const range = melo?.state.selection?.gcpRange;
+  if (!range) return;
+  if (Number(range.len) === 0) return;
+  const at = Number(range.gcpBegin) + Number(range.len);
+  try {
+    melo.state.moveTo(at, 0);
+  } catch {
+    /* 选区和模型对不上时保持原样 */
+  }
 }
 
 // 智能文档的编辑器服务注册在页面的依赖注入容器里，window.__getInstance 按名字取实例。
@@ -1037,6 +1160,12 @@ function onPickMention(event) {
 }
 
 function scheduleMention(event) {
+  // 普通敲字不可能凭空产生 @：没有正在跟踪的提及就不要每按一个键都去读文本流和选区，
+  // 把输入事务上的任务队列留给编辑器自己的逐字提交（Markdown 就靠这个）。
+  if (event?.type === "input" && typeof event.data === "string") {
+    if (event.data.includes("@")) mentionQueryUntil = Date.now() + 1200;
+    else if (!mentionActive && !savedMention && Date.now() > mentionQueryUntil) return;
+  }
   if (event?.target?.id === MELO_INPUT_ID) {
     // 原生 input 通知先于模型提交；短暂等待后再读，包含删除最后一个字符的场景。
     window.clearTimeout(meloModelTimer);
@@ -1235,6 +1364,7 @@ function onInsertDoc(event) {
     } else {
       insertLinkText(url);
     }
+    if (typed?.melo) collapseMeloCaret();
     if (typed && !typed.melo) deleteCapturedMention(typed);
   }
   savedMention = null;
@@ -1242,7 +1372,7 @@ function onInsertDoc(event) {
   dispatchMention({ active: false });
 }
 
-window.__WECOM_BETTER__ = "1.1.5";
+window.__WECOM_BETTER__ = "1.1.7";
 document.addEventListener(HELLO_EVENT, publish);
 document.addEventListener(WEB_LAYOUT_EVENT, onWebLayoutMessage);
 document.addEventListener(INSERT_DOC_EVENT, onInsertDoc);
@@ -1255,6 +1385,7 @@ document.addEventListener("compositionend", scheduleMention, true);
 window.addEventListener("scroll", scheduleMention, true);
 window.addEventListener("resize", scheduleMention);
 hookHistory();
+bootstrapMarkdownGuard();
 publish();
 window.setTimeout(primeViewersIfNeeded, 800);
 window.setTimeout(primeViewersIfNeeded, 2400);
@@ -1275,10 +1406,9 @@ new MutationObserver(function (mutations) {
 }).observe(document.documentElement, {
   childList: true,
   subtree: true,
-  characterData: true,
   attributes: true,
   attributeFilter: ["href", "data-link-href", "data-href"],
 });
-document.addEventListener("input", schedulePublish, true);
+// 输入本身由 watchEditing 的 onIdle 统一兜底；这里不再按每个键抢一次 80ms 定时器。
 document.addEventListener("paste", schedulePublish, true);
 window.setInterval(publish, POLL_MS);

@@ -1,15 +1,24 @@
 (() => {
   // src/editing.js
   var EDIT_IDLE_MS = 500;
+  var UI_IDLE_MS = 1500;
   function editorInput(target) {
     const el = target?.nodeType === 1 ? target : target?.parentElement;
     if (!el || el.closest?.("[id^='wxdoc-'], #wxov-float-layer")) return false;
     if (el.id === "melo-hidden-editor") return true;
     return Boolean(el.isContentEditable && el.closest?.("#root-editable, #sc-page-content, .surface"));
   }
+  function isEditorFocused() {
+    const el = document.activeElement;
+    if (!el || el.nodeType !== 1) return false;
+    if (el.closest?.("[id^='wxdoc-'], #wxov-float-layer")) return false;
+    if (el.id === "melo-hidden-editor") return true;
+    return Boolean(el.isContentEditable && el.closest?.("#root-editable, #sc-page-content, .surface"));
+  }
   function watchEditing({ onIdle, onEdit } = {}) {
     let composing = false;
     let until = 0;
+    let lastAt = 0;
     let timer = 0;
     function scheduleIdle() {
       window.clearTimeout(timer);
@@ -30,7 +39,8 @@
       }
       if (event.type === "compositionstart") composing = true;
       if (event.type === "compositionend" || event.type === "focusout") composing = false;
-      until = Date.now() + EDIT_IDLE_MS;
+      lastAt = Date.now();
+      until = lastAt + EDIT_IDLE_MS;
       onEdit?.();
       scheduleIdle();
     }
@@ -39,6 +49,16 @@
     return {
       isEditing() {
         return composing || Date.now() < until;
+      },
+      // 距离最后一次正文输入过去了多久；从未输入过返回 Infinity。
+      idleFor() {
+        return lastAt ? Date.now() - lastAt : Infinity;
+      },
+      hasEdited() {
+        return lastAt > 0;
+      },
+      isFocused() {
+        return isEditorFocused();
       },
       dispose() {
         window.clearTimeout(timer);
@@ -150,15 +170,19 @@
   // src/page-bridge.js
   var primed = false;
   var tickTimer = 0;
+  var snapshotTimer = 0;
+  var pendingSnapshot = null;
   var hooked = false;
   var hookedEditor = false;
   var webLayoutEnabled = true;
   var webLayoutDocId = "";
   var webLayoutUntil = 0;
   var webLayoutEditedDocId = "";
+  var webLayoutAttemptAt = 0;
   var editing = watchEditing({
     onIdle: schedulePublish,
     onEdit() {
+      hookMarkdownGuard();
       const path = parseDocPath(location.pathname);
       if (path?.kind !== "doc") return;
       webLayoutEditedDocId = path.id;
@@ -273,6 +297,69 @@
     listenTarget(xEditor, ["change", "dataChange", "transaction"], schedulePublish);
     listenTarget(xEditor?.dataCore, ["update", "change", "transaction"], schedulePublish);
   }
+  var MD_TOKEN_RE = /^\t*(#{1,6}|[-*+]|```|---|\*\*\*)$/;
+  var MD_SPACE_CHARS = /* @__PURE__ */ new Set([" ", "\xA0", "\u3000"]);
+  var MD_PARAGRAPH_RE = /^\t*(#{1,6}|[-*+]|```|---|\*\*\*)[\s\u00a0\u3000]$/;
+  var mdGuardBootTries = 0;
+  function markdownParagraphLine(editor) {
+    try {
+      const state = editor?._state;
+      const range = state?.selection?.gcpRange;
+      const pool = state?.getTextStream?.()?.textPool;
+      if (!range || Number(range.len) !== 0 || !pool || typeof pool.subText !== "function") return null;
+      const end = Number(range.gcpBegin);
+      if (!Number.isFinite(end) || end <= 0) return null;
+      const from = Math.max(0, end - 64);
+      const text = String(pool.subText(from, end - from) || "");
+      return text.split(/[\u0000-\u001f]/).pop() || "";
+    } catch {
+      return null;
+    }
+  }
+  function hookMarkdownGuard() {
+    const editor = window.pad?.editor || window.xEditor;
+    if (!editor || typeof editor.fire !== "function") return false;
+    if (editor.__wxwbMdGuard) return true;
+    const raw = editor.fire;
+    try {
+      editor.fire = function(notification) {
+        const result = raw.apply(this, arguments);
+        try {
+          const type = notification?.type;
+          const data = notification?.data;
+          if (type === "on_input" && typeof data === "string" && data.length > 0) {
+            const last = data.slice(-1);
+            if (MD_SPACE_CHARS.has(last)) {
+              const prefix = data.slice(0, -1);
+              const merged = prefix.length > 0 && MD_TOKEN_RE.test(prefix);
+              const lone = data.length === 1 && last !== " ";
+              if (merged || lone) {
+                const line = markdownParagraphLine(editor);
+                if (line === null ? merged : MD_PARAGRAPH_RE.test(line)) {
+                  let retry = { type, data: " " };
+                  const Ctor = notification.constructor;
+                  if (typeof Ctor === "function" && Ctor !== Object) retry = new Ctor(type, " ");
+                  raw.call(this, retry);
+                }
+              }
+            }
+          }
+        } catch {
+        }
+        return result;
+      };
+    } catch {
+      return false;
+    }
+    editor.__wxwbMdGuard = true;
+    return true;
+  }
+  function bootstrapMarkdownGuard() {
+    if (hookMarkdownGuard()) return;
+    if (mdGuardBootTries >= 20) return;
+    mdGuardBootTries += 1;
+    window.setTimeout(bootstrapMarkdownGuard, 250);
+  }
   function revealNativePanel() {
     document.documentElement.classList.remove(SILENT_PANEL_CLASS);
   }
@@ -297,7 +384,7 @@
       return;
     }
     if (primed) return;
-    if (editing.isEditing()) {
+    if (editing.isEditing() || editing.idleFor() < UI_IDLE_MS) {
       window.setTimeout(primeViewersIfNeeded, 600);
       return;
     }
@@ -559,7 +646,8 @@
     if (!webLayoutEnabled) return;
     const path = parseDocPath(location.pathname);
     if (!path || path.kind !== "doc") return;
-    if (editing.isEditing() || webLayoutEditedDocId === path.id) return;
+    if (editing.isEditing() || editing.idleFor() < UI_IDLE_MS) return;
+    if (webLayoutEditedDocId === path.id) return;
     if (webLayoutDocId !== path.id) {
       webLayoutDocId = path.id;
       webLayoutUntil = Date.now() + WEB_LAYOUT_WINDOW_MS;
@@ -569,6 +657,8 @@
       webLayoutUntil = Math.min(webLayoutUntil, Date.now() + WEB_LAYOUT_SETTLE_MS);
       return;
     }
+    if (Date.now() - webLayoutAttemptAt < WEB_LAYOUT_SETTLE_MS) return;
+    webLayoutAttemptAt = Date.now();
     const ltm = window.pad?.editor?._layoutTypeManager;
     if (!ltm || typeof ltm.switchTo !== "function") return;
     try {
@@ -644,33 +734,45 @@
   }
   function publish() {
     if (editing.isEditing()) return;
+    const idle = editing.idleFor();
+    if (idle < UI_IDLE_MS) {
+      schedulePublish(UI_IDLE_MS - idle);
+      return;
+    }
     hookRuntimeUpdates();
     hookEditorUpdates();
+    hookMarkdownGuard();
     applyWebLayoutIfNeeded();
     const viewers = collectViewers() || [];
     const total = collectTotalCount(viewers.length);
     if (viewers.length) primed = true;
-    document.dispatchEvent(
-      new CustomEvent(SNAPSHOT_EVENT, {
-        bubbles: true,
-        detail: {
-          source: MSG_SOURCE,
-          viewers,
-          total,
-          refs: collectRefDocs(),
-          docMeta: collectDocMeta(viewers),
-          docTitle: collectDocTitle(),
-          path: `${location.pathname}${location.search}`
-        }
-      })
-    );
+    queueSnapshot({
+      source: MSG_SOURCE,
+      viewers,
+      total,
+      refs: collectRefDocs(),
+      docMeta: collectDocMeta(viewers),
+      docTitle: collectDocTitle(),
+      path: `${location.pathname}${location.search}`
+    });
   }
-  function schedulePublish() {
+  function queueSnapshot(detail) {
+    pendingSnapshot = detail;
+    if (snapshotTimer) return;
+    snapshotTimer = window.setTimeout(function() {
+      snapshotTimer = 0;
+      const next = pendingSnapshot;
+      pendingSnapshot = null;
+      if (!next) return;
+      document.dispatchEvent(new CustomEvent(SNAPSHOT_EVENT, { bubbles: true, detail: next }));
+    }, 0);
+  }
+  function schedulePublish(delay = 80) {
     if (tickTimer) return;
     tickTimer = window.setTimeout(function() {
       tickTimer = 0;
       publish();
-    }, 80);
+    }, Math.max(80, delay));
   }
   function textOf(el) {
     return String(el.innerText || el.textContent || "").replace(/\s+/g, "");
@@ -757,6 +859,7 @@
   var forgetMentionTimer = 0;
   var meloCaretTimer = 0;
   var meloModelTimer = 0;
+  var mentionQueryUntil = 0;
   var lastMeloCaret = "";
   function mentionFromText(node, offset) {
     if (!node || node.nodeType !== Node.TEXT_NODE) return null;
@@ -841,6 +944,17 @@
     const range = located.melo.state.selection?.gcpRange;
     if (range?.gcpBegin !== located.start || range.len !== located.len) return null;
     return located.melo;
+  }
+  function collapseMeloCaret() {
+    const melo = meloEditor(false);
+    const range = melo?.state.selection?.gcpRange;
+    if (!range) return;
+    if (Number(range.len) === 0) return;
+    const at = Number(range.gcpBegin) + Number(range.len);
+    try {
+      melo.state.moveTo(at, 0);
+    } catch {
+    }
   }
   function smartCanvas() {
     const get = window.__getInstance;
@@ -1016,6 +1130,10 @@
     }, 80);
   }
   function scheduleMention(event) {
+    if (event?.type === "input" && typeof event.data === "string") {
+      if (event.data.includes("@")) mentionQueryUntil = Date.now() + 1200;
+      else if (!mentionActive && !savedMention && Date.now() > mentionQueryUntil) return;
+    }
     if (event?.target?.id === MELO_INPUT_ID) {
       window.clearTimeout(meloModelTimer);
       meloModelTimer = window.setTimeout(function() {
@@ -1186,13 +1304,14 @@
       } else {
         insertLinkText(url);
       }
+      if (typed?.melo) collapseMeloCaret();
       if (typed && !typed.melo) deleteCapturedMention(typed);
     }
     savedMention = null;
     mentionActive = false;
     dispatchMention({ active: false });
   }
-  window.__WECOM_BETTER__ = "1.1.5";
+  window.__WECOM_BETTER__ = "1.1.7";
   document.addEventListener(HELLO_EVENT, publish);
   document.addEventListener(WEB_LAYOUT_EVENT, onWebLayoutMessage);
   document.addEventListener(INSERT_DOC_EVENT, onInsertDoc);
@@ -1205,6 +1324,7 @@
   window.addEventListener("scroll", scheduleMention, true);
   window.addEventListener("resize", scheduleMention);
   hookHistory();
+  bootstrapMarkdownGuard();
   publish();
   window.setTimeout(primeViewersIfNeeded, 800);
   window.setTimeout(primeViewersIfNeeded, 2400);
@@ -1224,11 +1344,9 @@
   }).observe(document.documentElement, {
     childList: true,
     subtree: true,
-    characterData: true,
     attributes: true,
     attributeFilter: ["href", "data-link-href", "data-href"]
   });
-  document.addEventListener("input", schedulePublish, true);
   document.addEventListener("paste", schedulePublish, true);
   window.setInterval(publish, POLL_MS);
 })();
