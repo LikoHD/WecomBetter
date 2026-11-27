@@ -3030,7 +3030,7 @@
   }
   function onMentionPointer(event) {
     if (!guardOn || !ui3.open || !ui3.root) return;
-    if (event.type !== "click" && event.button !== 0) return;
+    if (!["click", "touchend"].includes(event.type) && event.button !== 0) return;
     muteNativeLayer();
     ui3.root.style.pointerEvents = "auto";
     ui3.root.style.visibility = "visible";
@@ -3042,7 +3042,7 @@
     choose(Number(row.dataset.index), "pointer");
   }
   function installMentionPointerGuard() {
-    ["pointerdown", "mousedown", "click"].forEach(function(type) {
+    ["pointerdown", "mousedown", "click", "pointerup", "mouseup", "touchend"].forEach(function(type) {
       window.addEventListener(type, onMentionPointer, true);
     });
   }

@@ -622,7 +622,7 @@ function panelRowAt(event) {
 // 必须比它更早拿到事件并截断，否则原生联系人面板会先被关掉，person 就点不进去。
 function onMentionPointer(event) {
   if (!guardOn || !ui.open || !ui.root) return;
-  if (event.type !== "click" && event.button !== 0) return;
+  if (!["click", "touchend"].includes(event.type) && event.button !== 0) return;
   muteNativeLayer();
   ui.root.style.pointerEvents = "auto";
   ui.root.style.visibility = "visible";
@@ -635,7 +635,7 @@ function onMentionPointer(event) {
 }
 
 export function installMentionPointerGuard() {
-  ["pointerdown", "mousedown", "click"].forEach(function (type) {
+  ["pointerdown", "mousedown", "click", "pointerup", "mouseup", "touchend"].forEach(function (type) {
     window.addEventListener(type, onMentionPointer, true);
   });
 }
