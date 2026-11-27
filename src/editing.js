@@ -8,6 +8,8 @@ function editorInput(target) {
   const el = target?.nodeType === 1 ? target : target?.parentElement;
   if (!el || el.closest?.("[id^='wxdoc-'], #wxov-float-layer")) return false;
   if (el.id === "melo-hidden-editor") return true;
+  // 普通文档的标题输入框不在 #root-editable / .surface 里，但它同样是正文编辑的一部分。
+  if (el.closest?.("#melo-doc-title")) return true;
   return Boolean(el.isContentEditable && el.closest?.("#root-editable, #sc-page-content, .surface"));
 }
 
@@ -18,6 +20,7 @@ export function isEditorFocused() {
   if (!el || el.nodeType !== 1) return false;
   if (el.closest?.("[id^='wxdoc-'], #wxov-float-layer")) return false;
   if (el.id === "melo-hidden-editor") return true;
+  if (el.closest?.("#melo-doc-title")) return true;
   return Boolean(el.isContentEditable && el.closest?.("#root-editable, #sc-page-content, .surface"));
 }
 

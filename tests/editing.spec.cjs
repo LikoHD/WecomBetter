@@ -21,6 +21,7 @@ async function openCanvas(page) {
     contentType: "text/html",
     body: `<!doctype html><body>
       <div class="surface"><div id="melo-hidden-editor" contenteditable="true"></div></div>
+      <input id="melo-doc-title">
       <div id="wxdoc-quick-search"><input id="search-input"></div>
     </body>`,
   }));
@@ -181,6 +182,25 @@ test("production MAIN re-fires a merged markdown burst as its own space notifica
   expect(await fire("###", "###")).toEqual(["###"]);
   // 普通正文里的全角空格不能被误判成 Markdown。
   expect(await fire("　", "测试　")).toEqual(["　"]);
+});
+
+test("typing in the document title also holds plugin work", async ({ page }) => {
+  await openCanvas(page);
+  await page.evaluate(() => { window.watcher = editingTest.watchEditing({}); });
+  expect(await page.evaluate(() => watcher.hasEdited())).toBe(false);
+
+  await page.locator("#melo-doc-title").focus();
+  await page.keyboard.type("标 题 ");
+  const during = await page.evaluate(() => ({
+    editing: watcher.isEditing(),
+    edited: watcher.hasEdited(),
+    focused: watcher.isFocused(),
+  }));
+  expect(during).toEqual({ editing: true, edited: true, focused: true });
+
+  await page.waitForTimeout(700);
+  expect(await page.evaluate(() => watcher.isEditing())).toBe(false);
+  expect(await page.evaluate(() => watcher.idleFor())).toBeLessThan(1500);
 });
 
 test("production MAIN waits for the quiet window and never switches layout while typing", async ({ page }) => {

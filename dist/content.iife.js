@@ -1391,6 +1391,7 @@
     const el = target?.nodeType === 1 ? target : target?.parentElement;
     if (!el || el.closest?.("[id^='wxdoc-'], #wxov-float-layer")) return false;
     if (el.id === "melo-hidden-editor") return true;
+    if (el.closest?.("#melo-doc-title")) return true;
     return Boolean(el.isContentEditable && el.closest?.("#root-editable, #sc-page-content, .surface"));
   }
   function isEditorFocused() {
@@ -1398,6 +1399,7 @@
     if (!el || el.nodeType !== 1) return false;
     if (el.closest?.("[id^='wxdoc-'], #wxov-float-layer")) return false;
     if (el.id === "melo-hidden-editor") return true;
+    if (el.closest?.("#melo-doc-title")) return true;
     return Boolean(el.isContentEditable && el.closest?.("#root-editable, #sc-page-content, .surface"));
   }
   function watchEditing({ onIdle, onEdit } = {}) {
