@@ -225,6 +225,13 @@ function bindRow(row, index) {
     ui.active = index;
     paintActive();
   });
+  // 兜底：正常情况下 window 捕获阶段已经 choose 过了（350ms 内会去重）；
+  // 万一捕获监听被别的扩展/原生浮层截断，行本身的 click 仍能选中。
+  row.addEventListener("click", function (event) {
+    event.preventDefault();
+    event.stopPropagation();
+    choose(index);
+  });
 }
 
 function renderPeople(startIndex) {
@@ -598,24 +605,39 @@ function muteNativeLayer() {
   });
 }
 
+function panelRowAt(event) {
+  const raw = event.target && event.target.nodeType === 1 ? event.target : event.target?.parentElement;
+  let hit = null;
+  try {
+    hit = document.elementFromPoint(event.clientX, event.clientY);
+  } catch {
+    hit = null;
+  }
+  const row = (raw && raw.closest?.(".wxmd-item")) || (hit && hit.closest?.(".wxmd-item"));
+  const onPanel = Boolean((raw && ui.root.contains(raw)) || (hit && ui.root.contains(hit)));
+  return { row: row && ui.root.contains(row) ? row : null, onPanel };
+}
+
+// 用 window 捕获阶段处理：编辑器自己的“点外面关闭”监听在 document 上，
+// 必须比它更早拿到事件并截断，否则原生联系人面板会先被关掉，person 就点不进去。
 function onMentionPointer(event) {
-  if (!guardOn || !ui.open || !ui.root || event.button !== 0) return;
+  if (!guardOn || !ui.open || !ui.root) return;
+  if (event.type !== "click" && event.button !== 0) return;
   muteNativeLayer();
   ui.root.style.pointerEvents = "auto";
   ui.root.style.visibility = "visible";
-  const raw = event.target && event.target.nodeType === 1 ? event.target : event.target?.parentElement;
-  const hit = document.elementFromPoint(event.clientX, event.clientY);
-  const row = (raw && raw.closest?.(".wxmd-item")) || (hit && hit.closest?.(".wxmd-item"));
-  const onPanel = (raw && ui.root.contains(raw)) || (hit && ui.root.contains(hit));
-  if (!onPanel && !(row && ui.root.contains(row))) return;
+  const { row, onPanel } = panelRowAt(event);
+  if (!onPanel && !row) return;
   event.preventDefault();
   event.stopImmediatePropagation();
-  if (!row || !ui.root.contains(row)) return;
+  if (!row) return;
   choose(Number(row.dataset.index));
 }
 
 export function installMentionPointerGuard() {
-  document.addEventListener("pointerdown", onMentionPointer, true);
+  ["pointerdown", "mousedown", "click"].forEach(function (type) {
+    window.addEventListener(type, onMentionPointer, true);
+  });
 }
 
 function choose(index) {

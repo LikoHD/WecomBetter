@@ -843,6 +843,36 @@ let meloCaretTimer = 0;
 let meloModelTimer = 0;
 let mentionQueryUntil = 0;
 let lastMeloCaret = "";
+const nativeItemCache = new Map();
+
+function nativeItemKey(text) {
+  return cleanText(text).replace(/\s+/g, "");
+}
+
+// 原生联系人面板可能在我们的 pointerdown/click 之后被编辑器自己的“点外面关闭”收掉。
+// 面板还在时把 item 元素记下来，真正选人时即使面板已卸载也能复用它的插入入口。
+function cacheNativeItems() {
+  const panel = nativeMentionPanel();
+  if (!panel) return;
+  if (nativeItemCache.size > 80) nativeItemCache.clear();
+  panel.querySelectorAll(".od_editor_atPopPanel_item").forEach(function (item) {
+    const node = item.querySelector(".od_editor_atPopPanel_item_text") || item;
+    const key = nativeItemKey(node.textContent || "");
+    if (key) nativeItemCache.set(key, item);
+  });
+  const more = panel.querySelector(".od_editor_atPopPanel_more");
+  if (more) nativeItemCache.set("__more__", more);
+}
+
+function focusMeloInput() {
+  const input = document.getElementById(MELO_INPUT_ID);
+  if (!input || document.activeElement === input) return;
+  try {
+    input.focus({ preventScroll: true });
+  } catch {
+    /* 编辑器可能暂时不可聚焦 */
+  }
+}
 
 function mentionFromText(node, offset) {
   if (!node || node.nodeType !== Node.TEXT_NODE) return null;
@@ -1105,6 +1135,7 @@ function publishMention() {
   }
   rememberMention(hit);
   mentionActive = true;
+  cacheNativeItems();
   dispatchMention({
     active: true,
     query: hit.query,
@@ -1122,12 +1153,12 @@ function onPickMention(event) {
   const detail = event.detail;
   if (!detail || detail.source !== MSG_SOURCE) return;
   const panel = nativeMentionPanel();
-  if (!panel) return;
   const kind = String(detail.kind || "");
   const label = String(detail.label || "").replace(/\s+/g, "");
   let target = null;
-  if (kind === "more") target = panel.querySelector(".od_editor_atPopPanel_more");
-  else {
+  if (kind === "more") {
+    target = (panel && panel.querySelector(".od_editor_atPopPanel_more")) || nativeItemCache.get("__more__") || null;
+  } else if (panel) {
     const items = panel.querySelectorAll(".od_editor_atPopPanel_item");
     for (let i = 0; i < items.length; i += 1) {
       const node = items[i].querySelector(".od_editor_atPopPanel_item_text") || items[i];
@@ -1138,16 +1169,23 @@ function onPickMention(event) {
       }
     }
   }
+  // 原生面板已被编辑器收起时，用面板还开着时缓存下来的 item 元素继续完成插入。
+  if (!target && kind !== "more") target = nativeItemCache.get(nativeItemKey(label)) || null;
   if (!target) return;
   const typed = mentionTarget();
   if (typed && !typed.melo) armMention(typed, true);
-  panel.style.setProperty("opacity", "1", "important");
-  panel.style.setProperty("pointer-events", "auto", "important");
+  if (typed?.melo) focusMeloInput();
+  if (panel) {
+    panel.style.setProperty("opacity", "1", "important");
+    panel.style.setProperty("pointer-events", "auto", "important");
+  }
   try {
     clickNative(target);
   } finally {
-    panel.style.setProperty("opacity", "0", "important");
-    panel.style.setProperty("pointer-events", "none", "important");
+    if (panel) {
+      panel.style.setProperty("opacity", "0", "important");
+      panel.style.setProperty("pointer-events", "none", "important");
+    }
   }
   mentionActive = false;
   dispatchMention({ active: false });
@@ -1372,7 +1410,7 @@ function onInsertDoc(event) {
   dispatchMention({ active: false });
 }
 
-window.__WECOM_BETTER__ = "1.1.8";
+window.__WECOM_BETTER__ = "1.1.9";
 document.addEventListener(HELLO_EVENT, publish);
 document.addEventListener(WEB_LAYOUT_EVENT, onWebLayoutMessage);
 document.addEventListener(INSERT_DOC_EVENT, onInsertDoc);

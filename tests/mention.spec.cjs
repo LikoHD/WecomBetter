@@ -257,6 +257,45 @@ async function openSmartCanvasPanel(page) {
   await openMentionPanel(page, pickDocs, 2);
 }
 
+test('person pick still works after the editor closes the native panel', async ({ page }) => {
+  await page.route('https://doc.weixin.qq.com/**', route => route.fulfill({
+    contentType: 'text/html',
+    body: `<!doctype html><html><head><meta charset="utf-8"></head><body><div class="surface"><div id="melo-hidden-editor" contenteditable="true"></div></div>
+      <div class="od_editor_atPopPanel" id="native-at">
+        <div class="od_editor_atPopPanel_item" onclick="window.nativePicked = '张三'">
+          <span class="od_editor_atPopPanel_item_text">张三</span>
+        </div>
+      </div></body></html>`,
+  }));
+  await page.goto('https://doc.weixin.qq.com/doc/mention-close');
+  await page.evaluate(() => {
+    window.text = '前文 @张';
+    window.mentions = [];
+    window.nativePicked = '';
+    const pool = { size: () => text.length, subText: (start, len) => text.slice(start, start + len) };
+    window.pad = { editor: {
+      _state: {
+        selection: { gcpRange: { gcpBegin: 4, len: 0 } },
+        getTextStream: () => ({ textPool: pool }),
+        moveTo(start, len) { this.selection.gcpRange = { gcpBegin: start, len }; },
+      },
+      clipboardManager: {},
+    } };
+    window.chrome = { runtime: { id: 'test-extension' }, storage: { sync: { get: async defaults => defaults }, local: { get: async defaults => defaults, set: async () => {} }, onChanged: { addListener() {} } } };
+    document.addEventListener('wecom-better:mention', e => mentions.push(e.detail));
+    document.getElementById('melo-hidden-editor').focus();
+  });
+  await page.addScriptTag({ path: path.join(repo, 'dist/page-bridge.iife.js') });
+  await page.addScriptTag({ path: path.join(repo, 'dist/content.iife.js') });
+  await page.evaluate(() => document.dispatchEvent(new Event('selectionchange')));
+  await expect(page.locator('#wxdoc-mention-docs .wxmd-item')).toHaveCount(1);
+
+  // 模拟编辑器自己的“点外面关闭”：原生面板在点击前就被移除了。
+  await page.evaluate(() => document.getElementById('native-at').remove());
+  await page.locator('#wxdoc-mention-docs .wxmd-item').click();
+  expect(await page.evaluate(() => window.nativePicked)).toBe('张三');
+});
+
 test('smart canvas inserts the doc picked with arrow keys and Enter', async ({ page }) => {
   await openSmartCanvasPanel(page);
   await page.keyboard.press('ArrowDown');

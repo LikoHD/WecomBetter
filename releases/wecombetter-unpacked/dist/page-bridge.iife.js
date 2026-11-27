@@ -863,6 +863,30 @@
   var meloModelTimer = 0;
   var mentionQueryUntil = 0;
   var lastMeloCaret = "";
+  var nativeItemCache = /* @__PURE__ */ new Map();
+  function nativeItemKey(text) {
+    return cleanText(text).replace(/\s+/g, "");
+  }
+  function cacheNativeItems() {
+    const panel = nativeMentionPanel();
+    if (!panel) return;
+    if (nativeItemCache.size > 80) nativeItemCache.clear();
+    panel.querySelectorAll(".od_editor_atPopPanel_item").forEach(function(item) {
+      const node = item.querySelector(".od_editor_atPopPanel_item_text") || item;
+      const key = nativeItemKey(node.textContent || "");
+      if (key) nativeItemCache.set(key, item);
+    });
+    const more = panel.querySelector(".od_editor_atPopPanel_more");
+    if (more) nativeItemCache.set("__more__", more);
+  }
+  function focusMeloInput() {
+    const input = document.getElementById(MELO_INPUT_ID);
+    if (!input || document.activeElement === input) return;
+    try {
+      input.focus({ preventScroll: true });
+    } catch {
+    }
+  }
   function mentionFromText(node, offset) {
     if (!node || node.nodeType !== Node.TEXT_NODE) return null;
     const parent = node.parentElement;
@@ -1082,6 +1106,7 @@
     }
     rememberMention(hit);
     mentionActive = true;
+    cacheNativeItems();
     dispatchMention({
       active: true,
       query: hit.query,
@@ -1097,12 +1122,12 @@
     const detail = event.detail;
     if (!detail || detail.source !== MSG_SOURCE) return;
     const panel = nativeMentionPanel();
-    if (!panel) return;
     const kind = String(detail.kind || "");
     const label = String(detail.label || "").replace(/\s+/g, "");
     let target = null;
-    if (kind === "more") target = panel.querySelector(".od_editor_atPopPanel_more");
-    else {
+    if (kind === "more") {
+      target = panel && panel.querySelector(".od_editor_atPopPanel_more") || nativeItemCache.get("__more__") || null;
+    } else if (panel) {
       const items = panel.querySelectorAll(".od_editor_atPopPanel_item");
       for (let i = 0; i < items.length; i += 1) {
         const node = items[i].querySelector(".od_editor_atPopPanel_item_text") || items[i];
@@ -1113,16 +1138,22 @@
         }
       }
     }
+    if (!target && kind !== "more") target = nativeItemCache.get(nativeItemKey(label)) || null;
     if (!target) return;
     const typed = mentionTarget();
     if (typed && !typed.melo) armMention(typed, true);
-    panel.style.setProperty("opacity", "1", "important");
-    panel.style.setProperty("pointer-events", "auto", "important");
+    if (typed?.melo) focusMeloInput();
+    if (panel) {
+      panel.style.setProperty("opacity", "1", "important");
+      panel.style.setProperty("pointer-events", "auto", "important");
+    }
     try {
       clickNative(target);
     } finally {
-      panel.style.setProperty("opacity", "0", "important");
-      panel.style.setProperty("pointer-events", "none", "important");
+      if (panel) {
+        panel.style.setProperty("opacity", "0", "important");
+        panel.style.setProperty("pointer-events", "none", "important");
+      }
     }
     mentionActive = false;
     dispatchMention({ active: false });
@@ -1313,7 +1344,7 @@
     mentionActive = false;
     dispatchMention({ active: false });
   }
-  window.__WECOM_BETTER__ = "1.1.8";
+  window.__WECOM_BETTER__ = "1.1.9";
   document.addEventListener(HELLO_EVENT, publish);
   document.addEventListener(WEB_LAYOUT_EVENT, onWebLayoutMessage);
   document.addEventListener(INSERT_DOC_EVENT, onInsertDoc);

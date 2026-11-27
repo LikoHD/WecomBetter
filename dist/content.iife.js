@@ -2671,6 +2671,11 @@
       ui3.active = index;
       paintActive();
     });
+    row.addEventListener("click", function(event) {
+      event.preventDefault();
+      event.stopPropagation();
+      choose(index);
+    });
   }
   function renderPeople(startIndex) {
     const frag = document.createDocumentFragment();
@@ -3011,23 +3016,35 @@
       }
     });
   }
+  function panelRowAt(event) {
+    const raw = event.target && event.target.nodeType === 1 ? event.target : event.target?.parentElement;
+    let hit = null;
+    try {
+      hit = document.elementFromPoint(event.clientX, event.clientY);
+    } catch {
+      hit = null;
+    }
+    const row = raw && raw.closest?.(".wxmd-item") || hit && hit.closest?.(".wxmd-item");
+    const onPanel = Boolean(raw && ui3.root.contains(raw) || hit && ui3.root.contains(hit));
+    return { row: row && ui3.root.contains(row) ? row : null, onPanel };
+  }
   function onMentionPointer(event) {
-    if (!guardOn || !ui3.open || !ui3.root || event.button !== 0) return;
+    if (!guardOn || !ui3.open || !ui3.root) return;
+    if (event.type !== "click" && event.button !== 0) return;
     muteNativeLayer();
     ui3.root.style.pointerEvents = "auto";
     ui3.root.style.visibility = "visible";
-    const raw = event.target && event.target.nodeType === 1 ? event.target : event.target?.parentElement;
-    const hit = document.elementFromPoint(event.clientX, event.clientY);
-    const row = raw && raw.closest?.(".wxmd-item") || hit && hit.closest?.(".wxmd-item");
-    const onPanel = raw && ui3.root.contains(raw) || hit && ui3.root.contains(hit);
-    if (!onPanel && !(row && ui3.root.contains(row))) return;
+    const { row, onPanel } = panelRowAt(event);
+    if (!onPanel && !row) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    if (!row || !ui3.root.contains(row)) return;
+    if (!row) return;
     choose(Number(row.dataset.index));
   }
   function installMentionPointerGuard() {
-    document.addEventListener("pointerdown", onMentionPointer, true);
+    ["pointerdown", "mousedown", "click"].forEach(function(type) {
+      window.addEventListener(type, onMentionPointer, true);
+    });
   }
   function choose(index) {
     const now = Date.now();
