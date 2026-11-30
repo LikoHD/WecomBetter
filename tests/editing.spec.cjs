@@ -150,8 +150,11 @@ test("production MAIN re-fires a merged markdown burst as its own space notifica
     } };
     pad.editor.on("on_input", (notification) => {
       mdData.push(notification.data);
-      // 模拟 MarkdownHandler：只有独立空格那一拍才会解析。
-      if (notification.data === " ") converted = true;
+      // 模拟 MarkdownHandler：只有独立空格那一拍才会解析，解析后段落里不再有标记。
+      if (notification.data === " ") {
+        converted = true;
+        poolText = "";
+      }
     });
     document.getElementById("melo-hidden-editor").focus();
   });
@@ -182,6 +185,57 @@ test("production MAIN re-fires a merged markdown burst as its own space notifica
   expect(await fire("###", "###")).toEqual(["###"]);
   // 普通正文里的全角空格不能被误判成 Markdown。
   expect(await fire("　", "测试　")).toEqual(["　"]);
+});
+
+test("production MAIN verifies the paragraph and retries a swallowed markdown conversion", async ({ page }) => {
+  await openCanvas(page);
+  await page.evaluate(() => {
+    window.mdData = [];
+    window.converted = false;
+    window.poolText = "";
+    class EditorNotification {
+      constructor(type, data) { this.type = type; this.data = data; }
+    }
+    window.EditorNotification = EditorNotification;
+    const listeners = {};
+    window.pad = { editor: {
+      _state: {
+        selection: { gcpRange: { gcpBegin: 0, len: 0 } },
+        getTextStream: () => ({ textPool: { subText: (start, len) => poolText.slice(start, start + len) } }),
+      },
+      on(type, fn) { (listeners[type] || (listeners[type] = [])).push(fn); },
+      fire(notification) { (listeners[notification.type] || []).forEach((fn) => fn(notification)); },
+    } };
+    pad.editor.on("on_input", (notification) => {
+      mdData.push(notification.data);
+      if (notification.data === " ") { converted = true; poolText = ""; }
+    });
+    document.getElementById("melo-hidden-editor").focus();
+  });
+  await page.addScriptTag({ path: path.join(repo, "dist/page-bridge.iife.js") });
+  await page.waitForTimeout(100);
+
+  // 这一拍不是合并 payload，但模型里的段落仍是未转换的六级标题标记。
+  await page.evaluate(() => {
+    mdData.length = 0;
+    poolText = "###### ";
+    pad.editor._state.selection.gcpRange = { gcpBegin: 7, len: 0 };
+    pad.editor.fire(new EditorNotification("on_input", "x "));
+  });
+  await page.waitForTimeout(300);
+  expect(await page.evaluate(() => mdData)).toEqual(["x ", " "]);
+  expect(await page.evaluate(() => converted)).toBe(true);
+
+  // 六级标题的合并 payload 也直接补发。
+  await page.evaluate(() => {
+    mdData.length = 0;
+    converted = false;
+    poolText = "###### ";
+    pad.editor._state.selection.gcpRange = { gcpBegin: 7, len: 0 };
+    pad.editor.fire(new EditorNotification("on_input", "###### "));
+  });
+  await page.waitForTimeout(300);
+  expect(await page.evaluate(() => mdData)).toEqual(["###### ", " "]);
 });
 
 test("typing in the document title also holds plugin work", async ({ page }) => {

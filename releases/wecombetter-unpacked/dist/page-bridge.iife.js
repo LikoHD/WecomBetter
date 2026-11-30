@@ -299,10 +299,14 @@
     listenTarget(xEditor, ["change", "dataChange", "transaction"], schedulePublish);
     listenTarget(xEditor?.dataCore, ["update", "change", "transaction"], schedulePublish);
   }
-  var MD_TOKEN_RE = /^\t*(#{1,6}|[-*+]|```|---|\*\*\*)$/;
+  var MD_TOKEN_RE = /^[\s\u0000-\u001f]*(#{1,6}|[-*+]|```|---|\*\*\*)$/;
   var MD_SPACE_CHARS = /* @__PURE__ */ new Set([" ", "\xA0", "\u3000"]);
-  var MD_PARAGRAPH_RE = /^\t*(#{1,6}|[-*+]|```|---|\*\*\*)[\s\u00a0\u3000]$/;
+  var MD_PARAGRAPH_RE = /^[\s\u0000-\u001f]*(#{1,6}|[-*+]|```|---|\*\*\*)[\s\u00a0\u3000]$/;
+  var MD_UNCONVERTED_RE = MD_PARAGRAPH_RE;
   var mdGuardBootTries = 0;
+  var mdRetryLine = "";
+  var mdRetryCount = 0;
+  var mdVerifyTimer = 0;
   function markdownParagraphLine(editor) {
     try {
       const state = editor?._state;
@@ -317,6 +321,35 @@
     } catch {
       return null;
     }
+  }
+  function makeSpaceNotification(Ctor) {
+    if (typeof Ctor === "function" && Ctor !== Object) return new Ctor("on_input", " ");
+    return { type: "on_input", data: " " };
+  }
+  function verifyMarkdownLine(editor, raw, Ctor) {
+    const line = markdownParagraphLine(editor);
+    if (!line || !MD_UNCONVERTED_RE.test(line)) {
+      mdRetryLine = "";
+      mdRetryCount = 0;
+      return;
+    }
+    if (line !== mdRetryLine) {
+      mdRetryLine = line;
+      mdRetryCount = 0;
+    }
+    if (mdRetryCount >= 2) return;
+    mdRetryCount += 1;
+    raw.call(editor, makeSpaceNotification(Ctor));
+    window.setTimeout(function() {
+      verifyMarkdownLine(editor, raw, Ctor);
+    }, 90);
+  }
+  function scheduleMarkdownVerify(editor, raw, Ctor) {
+    if (mdVerifyTimer) return;
+    mdVerifyTimer = window.setTimeout(function() {
+      mdVerifyTimer = 0;
+      verifyMarkdownLine(editor, raw, Ctor);
+    }, 60);
   }
   function hookMarkdownGuard() {
     const editor = window.pad?.editor || window.xEditor;
@@ -338,12 +371,10 @@
               if (merged || lone) {
                 const line = markdownParagraphLine(editor);
                 if (line === null ? merged : MD_PARAGRAPH_RE.test(line)) {
-                  let retry = { type, data: " " };
-                  const Ctor = notification.constructor;
-                  if (typeof Ctor === "function" && Ctor !== Object) retry = new Ctor(type, " ");
-                  raw.call(this, retry);
+                  raw.call(this, makeSpaceNotification(notification.constructor));
                 }
               }
+              scheduleMarkdownVerify(editor, raw, notification.constructor);
             }
           }
         } catch {
@@ -1365,7 +1396,7 @@
     mentionActive = false;
     dispatchMention({ active: false });
   }
-  window.__WECOM_BETTER__ = "1.1.11";
+  window.__WECOM_BETTER__ = "1.1.12";
   document.addEventListener(HELLO_EVENT, publish);
   document.addEventListener(WEB_LAYOUT_EVENT, onWebLayoutMessage);
   document.addEventListener(INSERT_DOC_EVENT, onInsertDoc);

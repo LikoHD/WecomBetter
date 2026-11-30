@@ -195,13 +195,18 @@ function hookEditorUpdates() {
 // 前缀是对的；这里只补发一次纯空格 on_input，让编辑器自己的解析器重新跑一遍。
 // 中文输入法下空格还可能是全角（U+3000）或不断行空格：它们同样不以 " " 开头，
 // 但段末字符仍是空格，解析器排除段末字符后照样能匹配，所以一并补发。
-const MD_TOKEN_RE = /^\t*(#{1,6}|[-*+]|```|---|\*\*\*)$/;
+const MD_TOKEN_RE = /^[\s\u0000-\u001f]*(#{1,6}|[-*+]|```|---|\*\*\*)$/;
 const MD_SPACE_CHARS = new Set([" ", "\u00a0", "\u3000"]);
-const MD_PARAGRAPH_RE = /^\t*(#{1,6}|[-*+]|```|---|\*\*\*)[\s\u00a0\u3000]$/;
+const MD_PARAGRAPH_RE = /^[\s\u0000-\u001f]*(#{1,6}|[-*+]|```|---|\*\*\*)[\s\u00a0\u3000]$/;
+// 这一拍之后段落里仍然是“标记 + 空格” = 编辑器没有转换（可能这一拍被合并/吞掉了）。
+const MD_UNCONVERTED_RE = MD_PARAGRAPH_RE;
 let mdGuardBootTries = 0;
+let mdRetryLine = "";
+let mdRetryCount = 0;
+let mdVerifyTimer = 0;
 
-// \u53ea\u5728\u201c\u6a21\u578b\u91cc\u7684\u5f53\u524d\u6bb5\u843d\u786e\u5b9e\u662f\u4e00\u4e2a Markdown \u6807\u8bb0 + \u7a7a\u683c\u201d\u65f6\u624d\u8865\u53d1\u3002
-// \u8fd9\u6837\u666e\u901a\u5168\u89d2\u7a7a\u683c/\u8fde\u7eed\u7a7a\u683c\u4e0d\u4f1a\u88ab\u8bef\u5224\u6210 Markdown\uff0c\u4e5f\u4e0d\u4f1a\u7ed9\u7f16\u8f91\u5668\u591a\u9001 on_input\u3002
+// 只在“模型里的当前段落确实是一个 Markdown 标记 + 空格”时才补发。
+// 这样普通全角空格/连续空格不会被误判成 Markdown，也不会给编辑器多送 on_input。
 function markdownParagraphLine(editor) {
   try {
     const state = editor?._state;
@@ -216,6 +221,40 @@ function markdownParagraphLine(editor) {
   } catch {
     return null;
   }
+}
+
+function makeSpaceNotification(Ctor) {
+  if (typeof Ctor === "function" && Ctor !== Object) return new Ctor("on_input", " ");
+  return { type: "on_input", data: " " };
+}
+
+// 补发之后核对模型：如果段落还是未转换的 Markdown 标记 + 空格，再补一次。
+// 每行最多补两次，行内容变化就重置，避免死循环。
+function verifyMarkdownLine(editor, raw, Ctor) {
+  const line = markdownParagraphLine(editor);
+  if (!line || !MD_UNCONVERTED_RE.test(line)) {
+    mdRetryLine = "";
+    mdRetryCount = 0;
+    return;
+  }
+  if (line !== mdRetryLine) {
+    mdRetryLine = line;
+    mdRetryCount = 0;
+  }
+  if (mdRetryCount >= 2) return;
+  mdRetryCount += 1;
+  raw.call(editor, makeSpaceNotification(Ctor));
+  window.setTimeout(function () {
+    verifyMarkdownLine(editor, raw, Ctor);
+  }, 90);
+}
+
+function scheduleMarkdownVerify(editor, raw, Ctor) {
+  if (mdVerifyTimer) return;
+  mdVerifyTimer = window.setTimeout(function () {
+    mdVerifyTimer = 0;
+    verifyMarkdownLine(editor, raw, Ctor);
+  }, 60);
 }
 
 function hookMarkdownGuard() {
@@ -240,12 +279,11 @@ function hookMarkdownGuard() {
               const line = markdownParagraphLine(editor);
               // 拿不到模型时退回 payload 判断（至少覆盖合并的那一种）。
               if (line === null ? merged : MD_PARAGRAPH_RE.test(line)) {
-                let retry = { type, data: " " };
-                const Ctor = notification.constructor;
-                if (typeof Ctor === "function" && Ctor !== Object) retry = new Ctor(type, " ");
-                raw.call(this, retry);
+                raw.call(this, makeSpaceNotification(notification.constructor));
               }
             }
+            // 不管这一拍的形状如何，都核对一次模型；覆盖被吞掉/合并掉的其它情况。
+            scheduleMarkdownVerify(editor, raw, notification.constructor);
           }
         }
       } catch {
@@ -1435,7 +1473,7 @@ function onInsertDoc(event) {
   dispatchMention({ active: false });
 }
 
-window.__WECOM_BETTER__ = "1.1.11";
+window.__WECOM_BETTER__ = "1.1.12";
 document.addEventListener(HELLO_EVENT, publish);
 document.addEventListener(WEB_LAYOUT_EVENT, onWebLayoutMessage);
 document.addEventListener(INSERT_DOC_EVENT, onInsertDoc);
