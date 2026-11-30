@@ -322,6 +322,70 @@
       return null;
     }
   }
+  var MD_HEADING_CLAMP_RE = /^[\s\u0000-\u001f]*#{4,6}[\s\u00a0\u3000]$/;
+  var MD_HEADING_ANY_RE = /^[\s\u0000-\u001f]*#{1,6}/;
+  function paragraphInfo(editor) {
+    try {
+      const state = editor?._state;
+      const svc = editor?.service;
+      const range = state?.selection?.gcpRange;
+      if (!range || !svc?.getSelection || !state?.getTextStream) return null;
+      const para = svc.getSelection().getParaRange(Number(range.gcpBegin));
+      if (!para) return null;
+      const pool = state.getTextStream()?.textPool;
+      const text = pool && typeof pool.subText === "function" ? String(pool.subText(para.begin(), Math.max(0, para.length())) || "") : "";
+      let style = null;
+      try {
+        const it = state.getTextStream().createParagraphIterator(para);
+        const prop = it && it.getCloneProperty && it.getCloneProperty();
+        style = prop?.pStyle?.val ?? null;
+      } catch {
+      }
+      return { begin: para.begin(), len: para.length(), text, style };
+    } catch {
+      return null;
+    }
+  }
+  function applyParagraphStyle(editor, styleId) {
+    const svc = editor?.service;
+    const selSvc = svc?.getSelection?.();
+    const caret = editor?._state?.selection?.gcpRange;
+    if (!selSvc || !caret) return false;
+    try {
+      const para = selSvc.getParaRange(Number(caret.gcpBegin));
+      if (!para) return false;
+      const range = svc.getDocument().getRange(para.begin(), Math.max(1, para.length() - 1));
+      range.setStyle(styleId);
+      return true;
+    } catch {
+      try {
+        selSvc.setStyleForRangeAsParagraph?.(styleId);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  }
+  function verifyHeadingClamp(editor, clamp, attempt) {
+    if (!clamp || attempt > 4) return;
+    const info = paragraphInfo(editor);
+    if (!info) return;
+    if (MD_HEADING_ANY_RE.test(info.text)) {
+      window.setTimeout(function() {
+        verifyHeadingClamp(editor, clamp, attempt + 1);
+      }, 120);
+      return;
+    }
+    if (info.style !== clamp.style) return;
+    applyParagraphStyle(editor, "heading 3");
+    const after = paragraphInfo(editor);
+    if (after && after.style === clamp.style) {
+      try {
+        editor.service.getSelection().setStyle("heading 3");
+      } catch {
+      }
+    }
+  }
   function makeSpaceNotification(Ctor) {
     if (typeof Ctor === "function" && Ctor !== Object) return new Ctor("on_input", " ");
     return { type: "on_input", data: " " };
@@ -358,6 +422,19 @@
     const raw = editor.fire;
     try {
       editor.fire = function(notification) {
+        let clamp = null;
+        try {
+          const type0 = notification?.type;
+          const data0 = notification?.data;
+          if (type0 === "on_input" && typeof data0 === "string" && data0.length > 0 && MD_SPACE_CHARS.has(data0.slice(-1))) {
+            const line0 = markdownParagraphLine(editor);
+            if (line0 && MD_HEADING_CLAMP_RE.test(line0)) {
+              const info0 = paragraphInfo(editor);
+              if (info0) clamp = { style: info0.style };
+            }
+          }
+        } catch {
+        }
         const result = raw.apply(this, arguments);
         try {
           const type = notification?.type;
@@ -375,6 +452,11 @@
                 }
               }
               scheduleMarkdownVerify(editor, raw, notification.constructor);
+              if (clamp) {
+                window.setTimeout(function() {
+                  verifyHeadingClamp(editor, clamp, 0);
+                }, 90);
+              }
             }
           }
         } catch {
@@ -1396,7 +1478,7 @@
     mentionActive = false;
     dispatchMention({ active: false });
   }
-  window.__WECOM_BETTER__ = "1.1.12";
+  window.__WECOM_BETTER__ = "1.1.13";
   document.addEventListener(HELLO_EVENT, publish);
   document.addEventListener(WEB_LAYOUT_EVENT, onWebLayoutMessage);
   document.addEventListener(INSERT_DOC_EVENT, onInsertDoc);

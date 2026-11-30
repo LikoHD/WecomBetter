@@ -223,6 +223,81 @@ function markdownParagraphLine(editor) {
   }
 }
 
+// 4~6 级标题：编辑器会删掉标记，但企微文档的样式表可能没有 heading 4~6，
+// 结果是标记没了、段落还是正文。这里检测到“标记已删 + 样式没变”就降级成三级标题。
+const MD_HEADING_CLAMP_RE = /^[\s\u0000-\u001f]*#{4,6}[\s\u00a0\u3000]$/;
+const MD_HEADING_ANY_RE = /^[\s\u0000-\u001f]*#{1,6}/;
+
+function paragraphInfo(editor) {
+  try {
+    const state = editor?._state;
+    const svc = editor?.service;
+    const range = state?.selection?.gcpRange;
+    if (!range || !svc?.getSelection || !state?.getTextStream) return null;
+    const para = svc.getSelection().getParaRange(Number(range.gcpBegin));
+    if (!para) return null;
+    const pool = state.getTextStream()?.textPool;
+    const text = pool && typeof pool.subText === "function"
+      ? String(pool.subText(para.begin(), Math.max(0, para.length())) || "")
+      : "";
+    let style = null;
+    try {
+      const it = state.getTextStream().createParagraphIterator(para);
+      const prop = it && it.getCloneProperty && it.getCloneProperty();
+      style = prop?.pStyle?.val ?? null;
+    } catch {
+      /* 拿不到段落样式就放弃降级 */
+    }
+    return { begin: para.begin(), len: para.length(), text, style };
+  } catch {
+    return null;
+  }
+}
+
+function applyParagraphStyle(editor, styleId) {
+  const svc = editor?.service;
+  const selSvc = svc?.getSelection?.();
+  const caret = editor?._state?.selection?.gcpRange;
+  if (!selSvc || !caret) return false;
+  try {
+    const para = selSvc.getParaRange(Number(caret.gcpBegin));
+    if (!para) return false;
+    const range = svc.getDocument().getRange(para.begin(), Math.max(1, para.length() - 1));
+    range.setStyle(styleId);
+    return true;
+  } catch {
+    try {
+      selSvc.setStyleForRangeAsParagraph?.(styleId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function verifyHeadingClamp(editor, clamp, attempt) {
+  if (!clamp || attempt > 4) return;
+  const info = paragraphInfo(editor);
+  if (!info) return;
+  if (MD_HEADING_ANY_RE.test(info.text)) {
+    // 标记还在：等编辑器自己的转换或我们的补发跑完
+    window.setTimeout(function () {
+      verifyHeadingClamp(editor, clamp, attempt + 1);
+    }, 120);
+    return;
+  }
+  if (info.style !== clamp.style) return; // 标题样式已经应用成功
+  applyParagraphStyle(editor, "heading 3");
+  const after = paragraphInfo(editor);
+  if (after && after.style === clamp.style) {
+    try {
+      editor.service.getSelection().setStyle("heading 3");
+    } catch {
+      /* 样式表不支持时保持原样 */
+    }
+  }
+}
+
 function makeSpaceNotification(Ctor) {
   if (typeof Ctor === "function" && Ctor !== Object) return new Ctor("on_input", " ");
   return { type: "on_input", data: " " };
@@ -264,6 +339,20 @@ function hookMarkdownGuard() {
   const raw = editor.fire;
   try {
     editor.fire = function (notification) {
+      let clamp = null;
+      try {
+        const type0 = notification?.type;
+        const data0 = notification?.data;
+        if (type0 === "on_input" && typeof data0 === "string" && data0.length > 0 && MD_SPACE_CHARS.has(data0.slice(-1))) {
+          const line0 = markdownParagraphLine(editor);
+          if (line0 && MD_HEADING_CLAMP_RE.test(line0)) {
+            const info0 = paragraphInfo(editor);
+            if (info0) clamp = { style: info0.style };
+          }
+        }
+      } catch {
+        /* 捕获失败就不降级 */
+      }
       const result = raw.apply(this, arguments);
       try {
         const type = notification?.type;
@@ -284,6 +373,11 @@ function hookMarkdownGuard() {
             }
             // 不管这一拍的形状如何，都核对一次模型；覆盖被吞掉/合并掉的其它情况。
             scheduleMarkdownVerify(editor, raw, notification.constructor);
+            if (clamp) {
+              window.setTimeout(function () {
+                verifyHeadingClamp(editor, clamp, 0);
+              }, 90);
+            }
           }
         }
       } catch {
@@ -1473,7 +1567,7 @@ function onInsertDoc(event) {
   dispatchMention({ active: false });
 }
 
-window.__WECOM_BETTER__ = "1.1.12";
+window.__WECOM_BETTER__ = "1.1.13";
 document.addEventListener(HELLO_EVENT, publish);
 document.addEventListener(WEB_LAYOUT_EVENT, onWebLayoutMessage);
 document.addEventListener(INSERT_DOC_EVENT, onInsertDoc);

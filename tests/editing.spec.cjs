@@ -238,6 +238,51 @@ test("production MAIN verifies the paragraph and retries a swallowed markdown co
   expect(await page.evaluate(() => mdData)).toEqual(["###### ", " "]);
 });
 
+test("production MAIN clamps an unsupported heading level to heading 3", async ({ page }) => {
+  await openCanvas(page);
+  await page.evaluate(() => {
+    window.mdData = [];
+    window.poolText = "###### ";
+    window.paraStyle = "body";
+    class EditorNotification {
+      constructor(type, data) { this.type = type; this.data = data; }
+    }
+    window.EditorNotification = EditorNotification;
+    const listeners = {};
+    window.pad = { editor: {
+      _state: {
+        selection: { gcpRange: { gcpBegin: 7, len: 0 } },
+        getTextStream: () => ({
+          textPool: { subText: (start, len) => poolText.slice(start, start + len) },
+          createParagraphIterator: () => ({ getCloneProperty: () => ({ pStyle: { val: paraStyle } }) }),
+        }),
+      },
+      service: {
+        getSelection: () => ({
+          getParaRange: () => ({ begin: () => 0, length: () => Math.max(1, poolText.length) }),
+          setStyleForRangeAsParagraph: (value) => { paraStyle = value; },
+          setStyle: (value) => { paraStyle = value; },
+        }),
+        getDocument: () => ({ getRange: () => ({ setStyle: (value) => { paraStyle = value; } }) }),
+      },
+      on(type, fn) { (listeners[type] || (listeners[type] = [])).push(fn); },
+      fire(notification) { (listeners[notification.type] || []).forEach((fn) => fn(notification)); },
+    } };
+    // 模拟编辑器：标记被删掉，但 heading 4~6 样式不存在，段落样式没变。
+    pad.editor.on("on_input", (notification) => {
+      mdData.push(notification.data);
+      if (notification.data === " " && poolText.includes("######")) poolText = "标题";
+    });
+    document.getElementById("melo-hidden-editor").focus();
+  });
+  await page.addScriptTag({ path: path.join(repo, "dist/page-bridge.iife.js") });
+  await page.waitForTimeout(100);
+  await page.evaluate(() => pad.editor.fire(new EditorNotification("on_input", "###### ")));
+  await page.waitForTimeout(400);
+  expect(await page.evaluate(() => paraStyle)).toBe("heading 3");
+  expect(await page.evaluate(() => poolText)).toBe("标题");
+});
+
 test("typing in the document title also holds plugin work", async ({ page }) => {
   await openCanvas(page);
   await page.evaluate(() => { window.watcher = editingTest.watchEditing({}); });
