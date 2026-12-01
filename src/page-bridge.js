@@ -204,6 +204,42 @@ let mdGuardBootTries = 0;
 let mdRetryLine = "";
 let mdRetryCount = 0;
 let mdVerifyTimer = 0;
+// 输入法合成期间只排队，等 compositionend 之后再补发。
+// 合成中给编辑器补 on_input 或改段落样式，会让企微把正在输入的标题临时
+// 按正文渲染，合成结束才恢复——也就是「打拼音时标题样式跳回正文」。
+let mdAfterComposition = [];
+let mdAfterCompositionTimer = 0;
+
+function flushAfterComposition() {
+  // 换候选停留很久时，兜底定时器不能把任务提前放出去；
+  // 只要输入法还在合成，就继续等 compositionend。
+  if (editing.isComposing()) {
+    window.clearTimeout(mdAfterCompositionTimer);
+    mdAfterCompositionTimer = window.setTimeout(flushAfterComposition, 1000);
+    return;
+  }
+  document.removeEventListener("compositionend", flushAfterComposition, true);
+  window.clearTimeout(mdAfterCompositionTimer);
+  mdAfterCompositionTimer = 0;
+  const tasks = mdAfterComposition;
+  mdAfterComposition = [];
+  tasks.forEach(function (task) {
+    try {
+      task();
+    } catch {
+      /* 编辑器重建等异常：放弃这一轮兜底 */
+    }
+  });
+}
+
+function afterComposition(task) {
+  if (!mdAfterCompositionTimer) {
+    document.addEventListener("compositionend", flushAfterComposition, true);
+    // 合成被 focusout/取消打断时不要让任务永远挂着。
+    mdAfterCompositionTimer = window.setTimeout(flushAfterComposition, 4000);
+  }
+  mdAfterComposition.push(task);
+}
 
 // 只在“模型里的当前段落确实是一个 Markdown 标记 + 空格”时才补发。
 // 这样普通全角空格/连续空格不会被误判成 Markdown，也不会给编辑器多送 on_input。
@@ -277,6 +313,17 @@ function applyParagraphStyle(editor, styleId) {
 
 function verifyHeadingClamp(editor, clamp, attempt) {
   if (!clamp || attempt > 4) return;
+  if (editing.isComposing()) {
+    // 合成中改段落样式就是标题样式跳动的直接来源，等合成结束再降级。
+    if (!clamp.queued) {
+      clamp.queued = true;
+      afterComposition(function () {
+        clamp.queued = false;
+        verifyHeadingClamp(editor, clamp, attempt);
+      });
+    }
+    return;
+  }
   const info = paragraphInfo(editor);
   if (!info) return;
   if (MD_HEADING_ANY_RE.test(info.text)) {
@@ -306,6 +353,12 @@ function makeSpaceNotification(Ctor) {
 // 补发之后核对模型：如果段落还是未转换的 Markdown 标记 + 空格，再补一次。
 // 每行最多补两次，行内容变化就重置，避免死循环。
 function verifyMarkdownLine(editor, raw, Ctor) {
+  if (editing.isComposing()) {
+    afterComposition(function () {
+      scheduleMarkdownVerify(editor, raw, Ctor);
+    });
+    return;
+  }
   const line = markdownParagraphLine(editor);
   if (!line || !MD_UNCONVERTED_RE.test(line)) {
     mdRetryLine = "";
@@ -343,7 +396,7 @@ function hookMarkdownGuard() {
       try {
         const type0 = notification?.type;
         const data0 = notification?.data;
-        if (type0 === "on_input" && typeof data0 === "string" && data0.length > 0 && MD_SPACE_CHARS.has(data0.slice(-1))) {
+        if (type0 === "on_input" && typeof data0 === "string" && data0.length > 0 && MD_SPACE_CHARS.has(data0.slice(-1)) && !editing.isComposing()) {
           const line0 = markdownParagraphLine(editor);
           if (line0 && MD_HEADING_CLAMP_RE.test(line0)) {
             const info0 = paragraphInfo(editor);
@@ -360,6 +413,13 @@ function hookMarkdownGuard() {
         if (type === "on_input" && typeof data === "string" && data.length > 0) {
           const last = data.slice(-1);
           if (MD_SPACE_CHARS.has(last)) {
+            // 输入法合成中：不补发、不改样式，等 compositionend 再核对一次模型。
+            if (editing.isComposing()) {
+              afterComposition(function () {
+                scheduleMarkdownVerify(editor, raw, notification.constructor);
+              });
+              return result;
+            }
             const prefix = data.slice(0, -1);
             // 两种情况：前缀是 Markdown 标记且被合并进同一拍；或者单独一个非半角空格。
             const merged = prefix.length > 0 && MD_TOKEN_RE.test(prefix);
@@ -1567,7 +1627,7 @@ function onInsertDoc(event) {
   dispatchMention({ active: false });
 }
 
-window.__WECOM_BETTER__ = "1.1.13";
+window.__WECOM_BETTER__ = "1.1.14";
 document.addEventListener(HELLO_EVENT, publish);
 document.addEventListener(WEB_LAYOUT_EVENT, onWebLayoutMessage);
 document.addEventListener(INSERT_DOC_EVENT, onInsertDoc);

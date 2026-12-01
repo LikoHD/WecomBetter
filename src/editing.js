@@ -63,6 +63,11 @@ export function watchEditing({ onIdle, onEdit } = {}) {
     isEditing() {
       return composing || Date.now() < until;
     },
+    // 输入法合成中：插件不能往编辑器补 on_input，也不能改段落样式，
+    // 否则企微会把正在输入的标题临时按正文渲染，合成结束才恢复。
+    isComposing() {
+      return composing;
+    },
     // 距离最后一次正文输入过去了多久；从未输入过返回 Infinity。
     idleFor() {
       return lastAt ? Date.now() - lastAt : Infinity;

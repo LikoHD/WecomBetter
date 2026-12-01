@@ -283,6 +283,55 @@ test("production MAIN clamps an unsupported heading level to heading 3", async (
   expect(await page.evaluate(() => poolText)).toBe("标题");
 });
 
+test("production MAIN holds markdown retries until IME composition ends", async ({ page }) => {
+  await openCanvas(page);
+  await page.evaluate(() => {
+    window.mdData = [];
+    window.converted = false;
+    window.poolText = "";
+    class EditorNotification {
+      constructor(type, data) { this.type = type; this.data = data; }
+    }
+    window.EditorNotification = EditorNotification;
+    const listeners = {};
+    window.pad = { editor: {
+      _state: {
+        selection: { gcpRange: { gcpBegin: 0, len: 0 } },
+        getTextStream: () => ({ textPool: { subText: (start, len) => poolText.slice(start, start + len) } }),
+      },
+      on(type, fn) { (listeners[type] || (listeners[type] = [])).push(fn); },
+      fire(notification) { (listeners[notification.type] || []).forEach((fn) => fn(notification)); },
+    } };
+    pad.editor.on("on_input", (notification) => {
+      mdData.push(notification.data);
+      if (notification.data === " ") { converted = true; poolText = ""; }
+    });
+    document.getElementById("melo-hidden-editor").focus();
+  });
+  await page.addScriptTag({ path: path.join(repo, "dist/page-bridge.iife.js") });
+  await page.waitForTimeout(100);
+
+  const result = await page.evaluate(async () => {
+    const hidden = document.getElementById("melo-hidden-editor");
+    mdData.length = 0;
+    converted = false;
+    poolText = "### ";
+    pad.editor._state.selection.gcpRange = { gcpBegin: 4, len: 0 };
+    hidden.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    pad.editor.fire(new EditorNotification("on_input", "### "));
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    const during = mdData.slice();
+    hidden.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "测试" }));
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    return { during, after: mdData.slice(), converted };
+  });
+
+  // 合成中绝不能给编辑器补 on_input，否则企微会把标题临时渲染成正文。
+  expect(result.during).toEqual(["### "]);
+  expect(result.after).toContain(" ");
+  expect(result.converted).toBe(true);
+});
+
 test("typing in the document title also holds plugin work", async ({ page }) => {
   await openCanvas(page);
   await page.evaluate(() => { window.watcher = editingTest.watchEditing({}); });

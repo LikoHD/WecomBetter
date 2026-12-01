@@ -52,6 +52,11 @@
       isEditing() {
         return composing || Date.now() < until;
       },
+      // 输入法合成中：插件不能往编辑器补 on_input，也不能改段落样式，
+      // 否则企微会把正在输入的标题临时按正文渲染，合成结束才恢复。
+      isComposing() {
+        return composing;
+      },
       // 距离最后一次正文输入过去了多久；从未输入过返回 Infinity。
       idleFor() {
         return lastAt ? Date.now() - lastAt : Infinity;
@@ -307,6 +312,33 @@
   var mdRetryLine = "";
   var mdRetryCount = 0;
   var mdVerifyTimer = 0;
+  var mdAfterComposition = [];
+  var mdAfterCompositionTimer = 0;
+  function flushAfterComposition() {
+    if (editing.isComposing()) {
+      window.clearTimeout(mdAfterCompositionTimer);
+      mdAfterCompositionTimer = window.setTimeout(flushAfterComposition, 1e3);
+      return;
+    }
+    document.removeEventListener("compositionend", flushAfterComposition, true);
+    window.clearTimeout(mdAfterCompositionTimer);
+    mdAfterCompositionTimer = 0;
+    const tasks = mdAfterComposition;
+    mdAfterComposition = [];
+    tasks.forEach(function(task) {
+      try {
+        task();
+      } catch {
+      }
+    });
+  }
+  function afterComposition(task) {
+    if (!mdAfterCompositionTimer) {
+      document.addEventListener("compositionend", flushAfterComposition, true);
+      mdAfterCompositionTimer = window.setTimeout(flushAfterComposition, 4e3);
+    }
+    mdAfterComposition.push(task);
+  }
   function markdownParagraphLine(editor) {
     try {
       const state = editor?._state;
@@ -368,6 +400,16 @@
   }
   function verifyHeadingClamp(editor, clamp, attempt) {
     if (!clamp || attempt > 4) return;
+    if (editing.isComposing()) {
+      if (!clamp.queued) {
+        clamp.queued = true;
+        afterComposition(function() {
+          clamp.queued = false;
+          verifyHeadingClamp(editor, clamp, attempt);
+        });
+      }
+      return;
+    }
     const info = paragraphInfo(editor);
     if (!info) return;
     if (MD_HEADING_ANY_RE.test(info.text)) {
@@ -391,6 +433,12 @@
     return { type: "on_input", data: " " };
   }
   function verifyMarkdownLine(editor, raw, Ctor) {
+    if (editing.isComposing()) {
+      afterComposition(function() {
+        scheduleMarkdownVerify(editor, raw, Ctor);
+      });
+      return;
+    }
     const line = markdownParagraphLine(editor);
     if (!line || !MD_UNCONVERTED_RE.test(line)) {
       mdRetryLine = "";
@@ -426,7 +474,7 @@
         try {
           const type0 = notification?.type;
           const data0 = notification?.data;
-          if (type0 === "on_input" && typeof data0 === "string" && data0.length > 0 && MD_SPACE_CHARS.has(data0.slice(-1))) {
+          if (type0 === "on_input" && typeof data0 === "string" && data0.length > 0 && MD_SPACE_CHARS.has(data0.slice(-1)) && !editing.isComposing()) {
             const line0 = markdownParagraphLine(editor);
             if (line0 && MD_HEADING_CLAMP_RE.test(line0)) {
               const info0 = paragraphInfo(editor);
@@ -442,6 +490,12 @@
           if (type === "on_input" && typeof data === "string" && data.length > 0) {
             const last = data.slice(-1);
             if (MD_SPACE_CHARS.has(last)) {
+              if (editing.isComposing()) {
+                afterComposition(function() {
+                  scheduleMarkdownVerify(editor, raw, notification.constructor);
+                });
+                return result;
+              }
               const prefix = data.slice(0, -1);
               const merged = prefix.length > 0 && MD_TOKEN_RE.test(prefix);
               const lone = data.length === 1 && last !== " ";
@@ -1478,7 +1532,7 @@
     mentionActive = false;
     dispatchMention({ active: false });
   }
-  window.__WECOM_BETTER__ = "1.1.13";
+  window.__WECOM_BETTER__ = "1.1.14";
   document.addEventListener(HELLO_EVENT, publish);
   document.addEventListener(WEB_LAYOUT_EVENT, onWebLayoutMessage);
   document.addEventListener(INSERT_DOC_EVENT, onInsertDoc);
