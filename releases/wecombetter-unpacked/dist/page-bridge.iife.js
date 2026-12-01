@@ -428,9 +428,70 @@
       }
     }
   }
-  function makeSpaceNotification(Ctor) {
-    if (typeof Ctor === "function" && Ctor !== Object) return new Ctor("on_input", " ");
+  function makeSpaceNotification() {
     return { type: "on_input", data: " " };
+  }
+  var MD_MERGED_HEADING_RE = /^([\s\u0000-\u001f]*)(#{1,6})([\s\u00a0\u3000])([\s\S]+)$/;
+  function convertMergedHeading(editor, data) {
+    const match = MD_MERGED_HEADING_RE.exec(data);
+    if (!match || editing.isComposing()) return false;
+    const state = editor?._state;
+    const selSvc = editor?.service?.getSelection?.();
+    const range = state?.selection?.gcpRange;
+    if (!state || !selSvc || !range || Number(range.len) !== 0) return false;
+    const line = markdownParagraphLine(editor);
+    if (line === null || line !== data) return false;
+    const caret = Number(range.gcpBegin);
+    const para = selSvc.getParaRange(caret);
+    if (!para) return false;
+    const begin = Number(para.begin());
+    const prefixLen = match[1].length + match[2].length + match[3].length;
+    const rest = data.slice(prefixLen);
+    if (!rest || begin + prefixLen !== caret - rest.length) return false;
+    const before = paragraphInfo(editor);
+    const level = match[2].length;
+    window.setTimeout(function() {
+      try {
+        if (editing.isComposing()) return;
+        const now = state.selection?.gcpRange;
+        if (!now || Number(now.len) !== 0 || Number(now.gcpBegin) !== caret) return;
+        if (markdownParagraphLine(editor) !== data) return;
+        const paraNow = selSvc.getParaRange(caret);
+        if (!paraNow) return;
+        const beginNow = Number(paraNow.begin());
+        const marker = data.slice(0, prefixLen);
+        const pool = state.getTextStream?.()?.textPool;
+        const head = pool && typeof pool.subText === "function" ? String(pool.subText(beginNow, prefixLen)) : "";
+        if (head !== marker) return;
+        const doc = editor.service?.getDocument?.();
+        const apply = function(name) {
+          try {
+            doc.getRange(beginNow, Math.max(1, paraNow.length() - 1)).setStyle(name);
+            return true;
+          } catch {
+            return false;
+          }
+        };
+        if (!apply("heading " + level)) return;
+        let styled = paragraphInfo(editor);
+        if ((!styled || styled.style === before?.style) && level > 3) {
+          if (!apply("heading 3")) return;
+          styled = paragraphInfo(editor);
+        }
+        if (!styled || styled.style === before?.style) return;
+        const RangeCtor = state.selection.gcpRange.constructor;
+        try {
+          selSvc.delete(new RangeCtor(beginNow, prefixLen));
+        } catch {
+          return;
+        }
+        const after = paragraphInfo(editor);
+        const text = after ? String(after.text).split(/[\u0000-\u001f]/)[0] : "";
+        if (after && text === rest) state.moveTo(beginNow + rest.length, 0);
+      } catch {
+      }
+    }, 0);
+    return true;
   }
   function verifyMarkdownLine(editor, raw, Ctor) {
     if (editing.isComposing()) {
@@ -488,6 +549,7 @@
           const type = notification?.type;
           const data = notification?.data;
           if (type === "on_input" && typeof data === "string" && data.length > 0) {
+            if (!editing.isComposing() && convertMergedHeading(editor, data)) return result;
             const last = data.slice(-1);
             if (MD_SPACE_CHARS.has(last)) {
               if (editing.isComposing()) {
@@ -1532,7 +1594,7 @@
     mentionActive = false;
     dispatchMention({ active: false });
   }
-  window.__WECOM_BETTER__ = "1.1.14";
+  window.__WECOM_BETTER__ = "1.1.15";
   document.addEventListener(HELLO_EVENT, publish);
   document.addEventListener(WEB_LAYOUT_EVENT, onWebLayoutMessage);
   document.addEventListener(INSERT_DOC_EVENT, onInsertDoc);

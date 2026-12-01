@@ -345,9 +345,86 @@ function verifyHeadingClamp(editor, clamp, attempt) {
   }
 }
 
-function makeSpaceNotification(Ctor) {
-  if (typeof Ctor === "function" && Ctor !== Object) return new Ctor("on_input", " ");
+function makeSpaceNotification() {
+  // 不要用编辑器 Notification 的构造函数去 new：实测部分版本的通知中心
+  // 只认普通对象 { type, data }，构造出来的实例不会触发 Markdown 解析。
   return { type: "on_input", data: " " };
+}
+
+// 快速输入时隐藏输入框可能把「###」、空格和标题文字合并成一拍
+// （payload = "### 标题"）。MarkdownHandler 只解析以空格开头的那一拍，
+// 这一拍会被整体跳过，段落里就留下字面量 "### 标题"、样式也不变。
+// 这里直接按编辑器的结果改模型：先应用标题样式，确认生效后再删掉段首的
+// “标记 + 空格”；期间用户继续输入或标记已经不在原位，就原样放弃。
+const MD_MERGED_HEADING_RE = /^([\s\u0000-\u001f]*)(#{1,6})([\s\u00a0\u3000])([\s\S]+)$/;
+
+
+function convertMergedHeading(editor, data) {
+  const match = MD_MERGED_HEADING_RE.exec(data);
+  if (!match || editing.isComposing()) return false;
+  const state = editor?._state;
+  const selSvc = editor?.service?.getSelection?.();
+  const range = state?.selection?.gcpRange;
+  if (!state || !selSvc || !range || Number(range.len) !== 0) return false;
+  const line = markdownParagraphLine(editor);
+  if (line === null || line !== data) return false;
+  const caret = Number(range.gcpBegin);
+  const para = selSvc.getParaRange(caret);
+  if (!para) return false;
+  const begin = Number(para.begin());
+  const prefixLen = match[1].length + match[2].length + match[3].length;
+  const rest = data.slice(prefixLen);
+  // 只在标记确实位于段首时替换，避免把正文中间的同名文字吃掉。
+  if (!rest || begin + prefixLen !== caret - rest.length) return false;
+  const before = paragraphInfo(editor);
+  const level = match[2].length;
+  // 补发 on_input 在真实编辑器里不一定被解析（通知中心对构造实例挑食），
+  // 这里直接按编辑器自己的结果改模型：先应用标题样式，确认生效后再删掉
+  // 段首的“标记 + 空格”。期间用户继续输入或标记已经不在原位，就原样放弃。
+  window.setTimeout(function () {
+    try {
+      if (editing.isComposing()) return;
+      const now = state.selection?.gcpRange;
+      if (!now || Number(now.len) !== 0 || Number(now.gcpBegin) !== caret) return;
+      if (markdownParagraphLine(editor) !== data) return;
+      const paraNow = selSvc.getParaRange(caret);
+      if (!paraNow) return;
+      const beginNow = Number(paraNow.begin());
+      const marker = data.slice(0, prefixLen);
+      const pool = state.getTextStream?.()?.textPool;
+      const head = pool && typeof pool.subText === "function" ? String(pool.subText(beginNow, prefixLen)) : "";
+      if (head !== marker) return;
+      const doc = editor.service?.getDocument?.();
+      const apply = function (name) {
+        try {
+          doc.getRange(beginNow, Math.max(1, paraNow.length() - 1)).setStyle(name);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      if (!apply("heading " + level)) return;
+      let styled = paragraphInfo(editor);
+      if ((!styled || styled.style === before?.style) && level > 3) {
+        // 这份文档没有 heading 4~6：沿用三级标题降级。
+        if (!apply("heading 3")) return;
+        styled = paragraphInfo(editor);
+      }
+      if (!styled || styled.style === before?.style) return;
+      const RangeCtor = state.selection.gcpRange.constructor;
+      try {
+        selSvc.delete(new RangeCtor(beginNow, prefixLen));
+      } catch {
+        return;
+      }
+      const after = paragraphInfo(editor);
+      const text = after ? String(after.text).split(/[\u0000-\u001f]/)[0] : "";
+      if (after && text === rest) state.moveTo(beginNow + rest.length, 0);
+    } catch {
+      /* 编辑器状态对不上：保持原文 */
+    }
+  }, 0);
+  return true;
 }
 
 // 补发之后核对模型：如果段落还是未转换的 Markdown 标记 + 空格，再补一次。
@@ -411,6 +488,8 @@ function hookMarkdownGuard() {
         const type = notification?.type;
         const data = notification?.data;
         if (type === "on_input" && typeof data === "string" && data.length > 0) {
+          // 合并成「### 标题」的一拍：按空格位置补发转换，成功就不再走下面的空格补发。
+          if (!editing.isComposing() && convertMergedHeading(editor, data)) return result;
           const last = data.slice(-1);
           if (MD_SPACE_CHARS.has(last)) {
             // 输入法合成中：不补发、不改样式，等 compositionend 再核对一次模型。
@@ -1627,7 +1706,7 @@ function onInsertDoc(event) {
   dispatchMention({ active: false });
 }
 
-window.__WECOM_BETTER__ = "1.1.14";
+window.__WECOM_BETTER__ = "1.1.15";
 document.addEventListener(HELLO_EVENT, publish);
 document.addEventListener(WEB_LAYOUT_EVENT, onWebLayoutMessage);
 document.addEventListener(INSERT_DOC_EVENT, onInsertDoc);

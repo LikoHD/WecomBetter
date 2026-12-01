@@ -332,6 +332,64 @@ test("production MAIN holds markdown retries until IME composition ends", async 
   expect(result.converted).toBe(true);
 });
 
+test("production MAIN converts a markdown heading merged into one payload", async ({ page }) => {
+  await openCanvas(page);
+  await page.evaluate(() => {
+    window.mdData = [];
+    window.model = "### abc";
+    window.style = "body";
+    window.caret = 7;
+    class EditorNotification {
+      constructor(type, data) { this.type = type; this.data = data; }
+    }
+    class GCPRange {
+      constructor(begin, len) { this.gcpBegin = begin; this.len = len; }
+    }
+    window.EditorNotification = EditorNotification;
+    window.GCPRange = GCPRange;
+    const listeners = {};
+    window.pad = { editor: {
+      _state: {
+        selection: { gcpRange: new GCPRange(7, 0) },
+        moveTo(pos, len) {
+          caret = pos;
+          pad.editor._state.selection.gcpRange = new GCPRange(pos, len || 0);
+        },
+        getTextStream: () => ({
+          textPool: { subText: (start, len) => model.slice(start, start + len) },
+          createParagraphIterator: () => ({ getCloneProperty: () => ({ pStyle: { val: style } }) }),
+        }),
+      },
+      service: {
+        getSelection: () => ({
+          getParaRange: () => ({ begin: () => 0, length: () => model.length + 1 }),
+          delete: (range) => {
+            model = model.slice(0, range.gcpBegin) + model.slice(range.gcpBegin + range.len);
+            caret = range.gcpBegin;
+            pad.editor._state.selection.gcpRange = new GCPRange(range.gcpBegin, 0);
+          },
+        }),
+        getDocument: () => ({ getRange: () => ({ setStyle: (value) => { style = value; } }) }),
+      },
+      on(type, fn) { (listeners[type] || (listeners[type] = [])).push(fn); },
+      fire(notification) { (listeners[notification.type] || []).forEach((fn) => fn(notification)); },
+    } };
+    pad.editor.on("on_input", (notification) => mdData.push(notification.data));
+    document.getElementById("melo-hidden-editor").focus();
+  });
+  await page.addScriptTag({ path: path.join(repo, "dist/page-bridge.iife.js") });
+  await page.waitForTimeout(100);
+
+  await page.evaluate(() => pad.editor.fire(new EditorNotification("on_input", "### abc")));
+  await page.waitForTimeout(300);
+  expect(await page.evaluate(() => ({ model, style, caret, mdData }))).toEqual({
+    model: "abc",
+    style: "heading 3",
+    caret: 3,
+    mdData: ["### abc"],
+  });
+});
+
 test("typing in the document title also holds plugin work", async ({ page }) => {
   await openCanvas(page);
   await page.evaluate(() => { window.watcher = editingTest.watchEditing({}); });
