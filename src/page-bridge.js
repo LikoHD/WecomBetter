@@ -357,75 +357,134 @@ function makeSpaceNotification() {
 // 这里直接按编辑器的结果改模型：先应用标题样式，确认生效后再删掉段首的
 // “标记 + 空格”；期间用户继续输入或标记已经不在原位，就原样放弃。
 const MD_MERGED_HEADING_RE = /^([\s\u0000-\u001f]*)(#{1,6})([\s\u00a0\u3000])([\s\S]+)$/;
+let pendingMergedHeading = null;
+let mdEnterHooked = false;
 
+// 真正改模型：先应用标题样式，确认生效后再删掉段首的“标记 + 空格”，
+// 最后按删除量把光标移回用户原来的位置（Enter 后就是新段落里）。
+function finishMergedHeading(editor, begin, prefixLen, rest, level, before) {
+  try {
+    if (editing.isComposing()) return false;
+    const state = editor?._state;
+    const selSvc = editor?.service?.getSelection?.();
+    const now = state?.selection?.gcpRange;
+    if (!state || !selSvc || !now || Number(now.len) !== 0) return false;
+    const nowCaret = Number(now.gcpBegin);
+    const pool = state.getTextStream?.()?.textPool;
+    if (!pool || typeof pool.subText !== "function") return false;
+    const paraNow = selSvc.getParaRange(begin);
+    if (!paraNow || Number(paraNow.begin()) !== begin) return false;
+    const full = String(pool.subText(begin, Math.max(0, paraNow.length()))).split(/[\u0000-\u001f]/)[0];
+    const markerText = String(pool.subText(begin, prefixLen));
+    if (full !== markerText + rest) return false;
+    if (nowCaret < begin + prefixLen) return false;
+    const doc = editor.service?.getDocument?.();
+    const apply = function (name) {
+      try {
+        doc.getRange(begin, Math.max(1, paraNow.length() - 1)).setStyle(name);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    if (!apply("heading " + level)) return false;
+    let styled = paragraphInfo(editor);
+    if ((!styled || styled.style === before?.style) && level > 3) {
+      // 这份文档没有 heading 4~6：沿用三级标题降级。
+      if (!apply("heading 3")) return false;
+      styled = paragraphInfo(editor);
+    }
+    if (!styled || styled.style === before?.style) return false;
+    const RangeCtor = state.selection.gcpRange.constructor;
+    try {
+      selSvc.delete(new RangeCtor(begin, prefixLen));
+    } catch {
+      return false;
+    }
+    const after = paragraphInfo(editor);
+    const text = after ? String(after.text).split(/[\u0000-\u001f]/)[0] : "";
+    if (!after || text !== rest) return false;
+    const target = nowCaret - prefixLen;
+    if (target >= begin) state.moveTo(target, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
-function convertMergedHeading(editor, data) {
+function readMergedHeading(editor, data) {
   const match = MD_MERGED_HEADING_RE.exec(data);
-  if (!match || editing.isComposing()) return false;
+  if (!match) return null;
   const state = editor?._state;
   const selSvc = editor?.service?.getSelection?.();
   const range = state?.selection?.gcpRange;
-  if (!state || !selSvc || !range || Number(range.len) !== 0) return false;
+  if (!state || !selSvc || !range || Number(range.len) !== 0) return null;
   const line = markdownParagraphLine(editor);
-  if (line === null || line !== data) return false;
+  if (line === null || line !== data) return null;
   const caret = Number(range.gcpBegin);
   const para = selSvc.getParaRange(caret);
-  if (!para) return false;
+  if (!para) return null;
   const begin = Number(para.begin());
   const prefixLen = match[1].length + match[2].length + match[3].length;
   const rest = data.slice(prefixLen);
   // 只在标记确实位于段首时替换，避免把正文中间的同名文字吃掉。
-  if (!rest || begin + prefixLen !== caret - rest.length) return false;
-  const before = paragraphInfo(editor);
-  const level = match[2].length;
-  // 补发 on_input 在真实编辑器里不一定被解析（通知中心对构造实例挑食），
-  // 这里直接按编辑器自己的结果改模型：先应用标题样式，确认生效后再删掉
-  // 段首的“标记 + 空格”。期间用户继续输入或标记已经不在原位，就原样放弃。
+  if (!rest || begin + prefixLen !== caret - rest.length) return null;
+  return { begin, prefixLen, rest, level: match[2].length, before: paragraphInfo(editor) };
+}
+
+function convertMergedHeading(editor, data) {
+  if (editing.isComposing()) return false;
+  const info = readMergedHeading(editor, data);
+  if (!info) return false;
+  const run = function () {
+    finishMergedHeading(editor, info.begin, info.prefixLen, info.rest, info.level, info.before);
+  };
+  pendingMergedHeading = run;
   window.setTimeout(function () {
-    try {
-      if (editing.isComposing()) return;
-      const now = state.selection?.gcpRange;
-      if (!now || Number(now.len) !== 0 || Number(now.gcpBegin) !== caret) return;
-      if (markdownParagraphLine(editor) !== data) return;
-      const paraNow = selSvc.getParaRange(caret);
-      if (!paraNow) return;
-      const beginNow = Number(paraNow.begin());
-      const marker = data.slice(0, prefixLen);
-      const pool = state.getTextStream?.()?.textPool;
-      const head = pool && typeof pool.subText === "function" ? String(pool.subText(beginNow, prefixLen)) : "";
-      if (head !== marker) return;
-      const doc = editor.service?.getDocument?.();
-      const apply = function (name) {
-        try {
-          doc.getRange(beginNow, Math.max(1, paraNow.length() - 1)).setStyle(name);
-          return true;
-        } catch {
-          return false;
-        }
-      };
-      if (!apply("heading " + level)) return;
-      let styled = paragraphInfo(editor);
-      if ((!styled || styled.style === before?.style) && level > 3) {
-        // 这份文档没有 heading 4~6：沿用三级标题降级。
-        if (!apply("heading 3")) return;
-        styled = paragraphInfo(editor);
-      }
-      if (!styled || styled.style === before?.style) return;
-      const RangeCtor = state.selection.gcpRange.constructor;
-      try {
-        selSvc.delete(new RangeCtor(beginNow, prefixLen));
-      } catch {
-        return;
-      }
-      const after = paragraphInfo(editor);
-      const text = after ? String(after.text).split(/[\u0000-\u001f]/)[0] : "";
-      if (after && text === rest) state.moveTo(beginNow + rest.length, 0);
-    } catch {
-      /* 编辑器状态对不上：保持原文 */
-    }
-  }, 0);
+    if (pendingMergedHeading === run) pendingMergedHeading = null;
+    run();
+  }, 50);
   return true;
 }
+
+// Enter 会把段落拆开。在编辑器处理 Enter 之前先把当前合并拍转换掉，
+// 光标停在标题文字末尾，Enter 生成的新段落才是正文。
+function bindMergedHeadingEnter() {
+  if (mdEnterHooked) return;
+  mdEnterHooked = true;
+  document.addEventListener(
+    "keydown",
+    function (event) {
+      if (event.key !== "Enter" || event.isComposing) return;
+      const editor = window.pad?.editor || window.xEditor;
+      if (editor) {
+        try {
+          const line = markdownParagraphLine(editor);
+          if (line && MD_MERGED_HEADING_RE.test(line)) {
+            const info = readMergedHeading(editor, line);
+            if (info && finishMergedHeading(editor, info.begin, info.prefixLen, info.rest, info.level, info.before)) {
+              pendingMergedHeading = null;
+              return;
+            }
+          }
+        } catch {
+          /* 转换失败就让 Enter 按原样执行 */
+        }
+      }
+      const run = pendingMergedHeading;
+      if (!run) return;
+      pendingMergedHeading = null;
+      try {
+        run();
+      } catch {
+        /* 转换失败就让 Enter 按原样执行 */
+      }
+    },
+    true
+  );
+}
+
+bindMergedHeadingEnter();
 
 // 补发之后核对模型：如果段落还是未转换的 Markdown 标记 + 空格，再补一次。
 // 每行最多补两次，行内容变化就重置，避免死循环。
@@ -1706,7 +1765,7 @@ function onInsertDoc(event) {
   dispatchMention({ active: false });
 }
 
-window.__WECOM_BETTER__ = "1.1.16";
+window.__WECOM_BETTER__ = "1.1.17";
 document.addEventListener(HELLO_EVENT, publish);
 document.addEventListener(WEB_LAYOUT_EVENT, onWebLayoutMessage);
 document.addEventListener(INSERT_DOC_EVENT, onInsertDoc);

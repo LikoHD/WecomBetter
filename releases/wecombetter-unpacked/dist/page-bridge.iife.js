@@ -432,67 +432,121 @@
     return { type: "on_input", data: " " };
   }
   var MD_MERGED_HEADING_RE = /^([\s\u0000-\u001f]*)(#{1,6})([\s\u00a0\u3000])([\s\S]+)$/;
-  function convertMergedHeading(editor, data) {
+  var pendingMergedHeading = null;
+  var mdEnterHooked = false;
+  function finishMergedHeading(editor, begin, prefixLen, rest, level, before) {
+    try {
+      if (editing.isComposing()) return false;
+      const state = editor?._state;
+      const selSvc = editor?.service?.getSelection?.();
+      const now = state?.selection?.gcpRange;
+      if (!state || !selSvc || !now || Number(now.len) !== 0) return false;
+      const nowCaret = Number(now.gcpBegin);
+      const pool = state.getTextStream?.()?.textPool;
+      if (!pool || typeof pool.subText !== "function") return false;
+      const paraNow = selSvc.getParaRange(begin);
+      if (!paraNow || Number(paraNow.begin()) !== begin) return false;
+      const full = String(pool.subText(begin, Math.max(0, paraNow.length()))).split(/[\u0000-\u001f]/)[0];
+      const markerText = String(pool.subText(begin, prefixLen));
+      if (full !== markerText + rest) return false;
+      if (nowCaret < begin + prefixLen) return false;
+      const doc = editor.service?.getDocument?.();
+      const apply = function(name) {
+        try {
+          doc.getRange(begin, Math.max(1, paraNow.length() - 1)).setStyle(name);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      if (!apply("heading " + level)) return false;
+      let styled = paragraphInfo(editor);
+      if ((!styled || styled.style === before?.style) && level > 3) {
+        if (!apply("heading 3")) return false;
+        styled = paragraphInfo(editor);
+      }
+      if (!styled || styled.style === before?.style) return false;
+      const RangeCtor = state.selection.gcpRange.constructor;
+      try {
+        selSvc.delete(new RangeCtor(begin, prefixLen));
+      } catch {
+        return false;
+      }
+      const after = paragraphInfo(editor);
+      const text = after ? String(after.text).split(/[\u0000-\u001f]/)[0] : "";
+      if (!after || text !== rest) return false;
+      const target = nowCaret - prefixLen;
+      if (target >= begin) state.moveTo(target, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  function readMergedHeading(editor, data) {
     const match = MD_MERGED_HEADING_RE.exec(data);
-    if (!match || editing.isComposing()) return false;
+    if (!match) return null;
     const state = editor?._state;
     const selSvc = editor?.service?.getSelection?.();
     const range = state?.selection?.gcpRange;
-    if (!state || !selSvc || !range || Number(range.len) !== 0) return false;
+    if (!state || !selSvc || !range || Number(range.len) !== 0) return null;
     const line = markdownParagraphLine(editor);
-    if (line === null || line !== data) return false;
+    if (line === null || line !== data) return null;
     const caret = Number(range.gcpBegin);
     const para = selSvc.getParaRange(caret);
-    if (!para) return false;
+    if (!para) return null;
     const begin = Number(para.begin());
     const prefixLen = match[1].length + match[2].length + match[3].length;
     const rest = data.slice(prefixLen);
-    if (!rest || begin + prefixLen !== caret - rest.length) return false;
-    const before = paragraphInfo(editor);
-    const level = match[2].length;
+    if (!rest || begin + prefixLen !== caret - rest.length) return null;
+    return { begin, prefixLen, rest, level: match[2].length, before: paragraphInfo(editor) };
+  }
+  function convertMergedHeading(editor, data) {
+    if (editing.isComposing()) return false;
+    const info = readMergedHeading(editor, data);
+    if (!info) return false;
+    const run = function() {
+      finishMergedHeading(editor, info.begin, info.prefixLen, info.rest, info.level, info.before);
+    };
+    pendingMergedHeading = run;
     window.setTimeout(function() {
-      try {
-        if (editing.isComposing()) return;
-        const now = state.selection?.gcpRange;
-        if (!now || Number(now.len) !== 0 || Number(now.gcpBegin) !== caret) return;
-        if (markdownParagraphLine(editor) !== data) return;
-        const paraNow = selSvc.getParaRange(caret);
-        if (!paraNow) return;
-        const beginNow = Number(paraNow.begin());
-        const marker = data.slice(0, prefixLen);
-        const pool = state.getTextStream?.()?.textPool;
-        const head = pool && typeof pool.subText === "function" ? String(pool.subText(beginNow, prefixLen)) : "";
-        if (head !== marker) return;
-        const doc = editor.service?.getDocument?.();
-        const apply = function(name) {
-          try {
-            doc.getRange(beginNow, Math.max(1, paraNow.length() - 1)).setStyle(name);
-            return true;
-          } catch {
-            return false;
-          }
-        };
-        if (!apply("heading " + level)) return;
-        let styled = paragraphInfo(editor);
-        if ((!styled || styled.style === before?.style) && level > 3) {
-          if (!apply("heading 3")) return;
-          styled = paragraphInfo(editor);
-        }
-        if (!styled || styled.style === before?.style) return;
-        const RangeCtor = state.selection.gcpRange.constructor;
-        try {
-          selSvc.delete(new RangeCtor(beginNow, prefixLen));
-        } catch {
-          return;
-        }
-        const after = paragraphInfo(editor);
-        const text = after ? String(after.text).split(/[\u0000-\u001f]/)[0] : "";
-        if (after && text === rest) state.moveTo(beginNow + rest.length, 0);
-      } catch {
-      }
-    }, 0);
+      if (pendingMergedHeading === run) pendingMergedHeading = null;
+      run();
+    }, 50);
     return true;
   }
+  function bindMergedHeadingEnter() {
+    if (mdEnterHooked) return;
+    mdEnterHooked = true;
+    document.addEventListener(
+      "keydown",
+      function(event) {
+        if (event.key !== "Enter" || event.isComposing) return;
+        const editor = window.pad?.editor || window.xEditor;
+        if (editor) {
+          try {
+            const line = markdownParagraphLine(editor);
+            if (line && MD_MERGED_HEADING_RE.test(line)) {
+              const info = readMergedHeading(editor, line);
+              if (info && finishMergedHeading(editor, info.begin, info.prefixLen, info.rest, info.level, info.before)) {
+                pendingMergedHeading = null;
+                return;
+              }
+            }
+          } catch {
+          }
+        }
+        const run = pendingMergedHeading;
+        if (!run) return;
+        pendingMergedHeading = null;
+        try {
+          run();
+        } catch {
+        }
+      },
+      true
+    );
+  }
+  bindMergedHeadingEnter();
   function verifyMarkdownLine(editor, raw, Ctor) {
     if (editing.isComposing()) {
       afterComposition(function() {
@@ -1594,7 +1648,7 @@
     mentionActive = false;
     dispatchMention({ active: false });
   }
-  window.__WECOM_BETTER__ = "1.1.16";
+  window.__WECOM_BETTER__ = "1.1.17";
   document.addEventListener(HELLO_EVENT, publish);
   document.addEventListener(WEB_LAYOUT_EVENT, onWebLayoutMessage);
   document.addEventListener(INSERT_DOC_EVENT, onInsertDoc);
