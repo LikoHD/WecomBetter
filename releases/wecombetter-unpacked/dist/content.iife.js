@@ -1468,7 +1468,6 @@
     meta: null,
     root: null,
     parts: null,
-    inset: null,
     deferred: null
   };
   var deferTimer = 0;
@@ -1625,23 +1624,6 @@
     const rect = view.getBoundingClientRect();
     return rect.width > 40 ? view : null;
   }
-  function measureFirstPageInset(canvas) {
-    const page = document.querySelector(".melo-page-container-view.page-0");
-    if (!page || !canvas) return null;
-    const pageRect = page.getBoundingClientRect();
-    if (pageRect.height <= 0) return null;
-    const para = page.querySelector(".paragraph-drag-cover");
-    if (!para) return null;
-    const paraRect = para.getBoundingClientRect();
-    if (paraRect.height < 6 || paraRect.width < 12) return null;
-    const top = paraRect.top - pageRect.top;
-    if (top < 0) return null;
-    const canvasRect = canvas.getBoundingClientRect();
-    return {
-      contentTop: Math.round(pageRect.top - canvasRect.top + top),
-      contentLeft: Math.round(paraRect.left - canvasRect.left)
-    };
-  }
   function findDocTitleAnchor() {
     const input = document.getElementById("melo-doc-title");
     if (input && !input.closest("#workbench-titlebar")) {
@@ -1649,7 +1631,12 @@
       if (rect.width > 40 && rect.height > 16 && rect.top > 70) return { el: input, mode: "text" };
     }
     const canvas = findDocCanvas();
-    if (canvas) return { el: canvas, mode: "canvas" };
+    if (canvas) {
+      const page = canvas.querySelector(".melo-page-container-view.page-0");
+      const para = page?.querySelector(".paragraph-drag-cover");
+      if (para) return { el: para, mode: "canvas" };
+      return { el: canvas, mode: "canvas" };
+    }
     if (hasDocPages()) return null;
     if (input) return { el: input, mode: "bar" };
     return null;
@@ -1666,20 +1653,20 @@
     const rect = title.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return false;
     if (mode === "canvas") {
-      const canvas = title;
-      const pos = getComputedStyle(canvas).position;
-      if (pos === "static") canvas.style.position = "relative";
+      const floor2 = contentFloor();
+      if (rect.bottom <= floor2 || rect.top >= window.innerHeight) return false;
       root.dataset.mode = "doc";
-      root.style.position = "absolute";
-      if (root.parentElement !== canvas) canvas.appendChild(root);
-      const inset = measureFirstPageInset(canvas) || ui2.inset;
-      if (inset) ui2.inset = inset;
-      const height = root.offsetHeight || META_FALLBACK_H;
-      root.style.top = `${Math.max(CANVAS_GAP, inset ? inset.contentTop - height - CANVAS_GAP : CANVAS_GAP)}px`;
-      root.style.left = `${inset && inset.contentLeft > 0 ? inset.contentLeft : 64}px`;
+      root.style.position = "fixed";
       root.style.width = "max-content";
-      root.style.maxWidth = "min(560px, calc(100% - 88px))";
-      root.style.zIndex = "6";
+      root.style.zIndex = "200";
+      attachToHtml(root);
+      const height = root.offsetHeight || META_FALLBACK_H;
+      const top2 = Math.round(rect.top - height - CANVAS_GAP);
+      if (top2 < floor2) return false;
+      const left2 = Math.max(8, Math.round(rect.left));
+      root.style.left = `${left2}px`;
+      root.style.top = `${top2}px`;
+      root.style.maxWidth = `${Math.max(280, Math.round(window.innerWidth - left2 - 24))}px`;
       dropExtraMeta(root);
       return true;
     }
@@ -1878,7 +1865,6 @@
     ui2.meta = null;
     ui2.root = null;
     ui2.parts = null;
-    ui2.inset = null;
     ui2.deferred = null;
     window.clearTimeout(deferTimer);
     deferTimer = 0;
@@ -1899,7 +1885,6 @@
       ui2.meta = null;
       ui2.signature = "";
       ui2.mode = "";
-      ui2.inset = null;
       if (existing) existing.setAttribute("data-empty", "1");
     }
     ui2.docId = docId;

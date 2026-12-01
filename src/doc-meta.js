@@ -10,7 +10,6 @@ const ui = {
   meta: null,
   root: null,
   parts: null,
-  inset: null,
   deferred: null,
 };
 
@@ -197,31 +196,6 @@ function findDocCanvas() {
   return rect.width > 40 ? view : null;
 }
 
-// 量出首页正文真正从哪里开始，坐标一律换算成「相对 canvas（.melo-doc-view）」再缓存。
-// 不能缓存视口坐标：滚动后视口坐标就过期了，拿它和实时 rect 做差会让元信息漂走。
-// 页边距也不能从 pgMar 推算：Web/页面版式下编辑器渲染的实际留白和模型里的 pgMar 不是
-// 一回事（实测 1417 twip≈94px，渲染却只留 42px），按模型算就会把创建人信息压到标题上。
-// 用首个 .paragraph-drag-cover（第一段的段落框）同时取上边和左边：它就是正文起点，
-// 比「遍历整页取最小 top」省掉几十次强制重排，实测 Web/连页/页面三种版式下两者的
-// top 完全一致（42/94/42），而左边必须用它——遍历会取到更靠左的拖拽把手/快捷菜单。
-function measureFirstPageInset(canvas) {
-  const page = document.querySelector(".melo-page-container-view.page-0");
-  if (!page || !canvas) return null;
-  const pageRect = page.getBoundingClientRect();
-  if (pageRect.height <= 0) return null;
-  const para = page.querySelector(".paragraph-drag-cover");
-  if (!para) return null;
-  const paraRect = para.getBoundingClientRect();
-  if (paraRect.height < 6 || paraRect.width < 12) return null;
-  const top = paraRect.top - pageRect.top;
-  if (top < 0) return null;
-  const canvasRect = canvas.getBoundingClientRect();
-  return {
-    contentTop: Math.round(pageRect.top - canvasRect.top + top),
-    contentLeft: Math.round(paraRect.left - canvasRect.left),
-  };
-}
-
 function findDocTitleAnchor() {
   const input = document.getElementById("melo-doc-title");
   if (input && !input.closest("#workbench-titlebar")) {
@@ -229,7 +203,15 @@ function findDocTitleAnchor() {
     if (rect.width > 40 && rect.height > 16 && rect.top > 70) return { el: input, mode: "text" };
   }
   const canvas = findDocCanvas();
-  if (canvas) return { el: canvas, mode: "canvas" };
+  if (canvas) {
+    // 画布文档：以首页第一段的段落框作为标题锚点，只用来量位置；
+    // 元信息本身必须挂在编辑器 DOM 之外，否则会触发编辑器的
+    // ResizeObserver / MutationObserver，输入时反复重排（标题格式就会抖）。
+    const page = canvas.querySelector(".melo-page-container-view.page-0");
+    const para = page?.querySelector(".paragraph-drag-cover");
+    if (para) return { el: para, mode: "canvas" };
+    return { el: canvas, mode: "canvas" };
+  }
   if (hasDocPages()) return null;
   if (input) return { el: input, mode: "bar" };
   return null;
@@ -248,24 +230,24 @@ function alignDocOverlay(root, anchor) {
   const rect = title.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return false;
   if (mode === "canvas") {
-    // 挂在 .melo-doc-view（所有分页的稳定父节点）上，用 absolute 落在首页顶部页边距里，
-    // 随文档原生滚动、显示在标题上方。不能挂 page-0：那个 DOM 节点会被虚拟化复用成
-    // page-2/page-3，元信息会跟着跑到文档中部反复出现。
-    const canvas = title;
-    const pos = getComputedStyle(canvas).position;
-    if (pos === "static") canvas.style.position = "relative";
+    // 画布文档只拿标题段落的位置当锚点，元信息本身挂在编辑器 DOM 之外用 fixed 跟随。
+    // 以前把节点 absolute 塞进 .melo-doc-view，输入时编辑器会因为它反复重排，
+    // 控制台报 ResizeObserver loop，标题样式也会跟着抖。
+    const floor = contentFloor();
+    if (rect.bottom <= floor || rect.top >= window.innerHeight) return false;
     root.dataset.mode = "doc";
-    root.style.position = "absolute";
-    if (root.parentElement !== canvas) canvas.appendChild(root);
-    const inset = measureFirstPageInset(canvas) || ui.inset;
-    if (inset) ui.inset = inset;
-    const height = root.offsetHeight || META_FALLBACK_H;
-    // 正文起点往上一个身位放元信息；页边距不够高时贴顶，宁可紧一点也不压住标题。
-    root.style.top = `${Math.max(CANVAS_GAP, inset ? inset.contentTop - height - CANVAS_GAP : CANVAS_GAP)}px`;
-    root.style.left = `${inset && inset.contentLeft > 0 ? inset.contentLeft : 64}px`;
+    root.style.position = "fixed";
     root.style.width = "max-content";
-    root.style.maxWidth = "min(560px, calc(100% - 88px))";
-    root.style.zIndex = "6";
+    root.style.zIndex = "200";
+    attachToHtml(root);
+    const height = root.offsetHeight || META_FALLBACK_H;
+    const top = Math.round(rect.top - height - CANVAS_GAP);
+    // 标题上方没有足够留白时宁可不显示，也不要压在标题上。
+    if (top < floor) return false;
+    const left = Math.max(8, Math.round(rect.left));
+    root.style.left = `${left}px`;
+    root.style.top = `${top}px`;
+    root.style.maxWidth = `${Math.max(280, Math.round(window.innerWidth - left - 24))}px`;
     dropExtraMeta(root);
     return true;
   }
@@ -495,7 +477,6 @@ export function unmountDocMeta() {
   ui.meta = null;
   ui.root = null;
   ui.parts = null;
-  ui.inset = null;
   ui.deferred = null;
   window.clearTimeout(deferTimer);
   deferTimer = 0;
@@ -520,7 +501,6 @@ export function renderDocMeta(meta) {
     ui.meta = null;
     ui.signature = "";
     ui.mode = "";
-    ui.inset = null;
     if (existing) existing.setAttribute("data-empty", "1");
   }
   ui.docId = docId;

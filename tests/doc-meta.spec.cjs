@@ -319,6 +319,9 @@ test("ordinary canvas documents retain metadata placement and page DOM", async (
   const before = await page.locator(".page-0").innerHTML();
   await renderMeta(page);
   await expect(page.locator("#wxdoc-doc-meta")).toBeVisible();
-  await expect(page.locator(".melo-doc-view > #wxdoc-doc-meta")).toHaveCount(1);
+  // 元信息必须留在编辑器 DOM 之外：塞进 .melo-doc-view 会触发编辑器的
+  // ResizeObserver 循环，输入时标题样式抖动。
+  expect(await page.evaluate(() => !!document.getElementById("wxdoc-doc-meta").closest(".melo-doc-view"))).toBe(false);
+  expect(await page.evaluate(() => getComputedStyle(document.getElementById("wxdoc-doc-meta")).position)).toBe("fixed");
   expect(await page.locator(".page-0").innerHTML()).toBe(before);
 });
