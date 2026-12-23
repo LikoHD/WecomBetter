@@ -46,6 +46,7 @@ export const DEFAULT_FEATURES = {
 export const SNAPSHOT_EVENT = "wecom-better:snapshot";
 export const HELLO_EVENT = "wecom-better:hello";
 export const WEB_LAYOUT_EVENT = "wecom-better:web-layout";
+export const MENTION_FEATURE_EVENT = "wecom-better:mention-feature";
 export const WEB_LAYOUT_TYPE = 8;
 export const MENTION_EVENT = "wecom-better:mention";
 export const INSERT_DOC_EVENT = "wecom-better:insert-doc";

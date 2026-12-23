@@ -31,6 +31,7 @@
   var SNAPSHOT_EVENT = "wecom-better:snapshot";
   var HELLO_EVENT = "wecom-better:hello";
   var WEB_LAYOUT_EVENT = "wecom-better:web-layout";
+  var MENTION_FEATURE_EVENT = "wecom-better:mention-feature";
   var MENTION_EVENT = "wecom-better:mention";
   var INSERT_DOC_EVENT = "wecom-better:insert-doc";
   var PICK_MENTION_EVENT = "wecom-better:pick-mention";
@@ -4169,6 +4170,7 @@ ${v.avatar}`).join("|")}#${viewers.length}/${total}`;
   var lastPageKey = "";
   var applyRetryTimer = 0;
   var lastWebLayoutSent = null;
+  var lastMentionSent = null;
   var pendingApply = false;
   var quietTimer = 0;
   var editing2 = watchEditing({
@@ -4204,6 +4206,17 @@ ${v.avatar}`).join("|")}#${viewers.length}/${total}`;
     lastWebLayoutSent = enabled;
     document.dispatchEvent(
       new CustomEvent(WEB_LAYOUT_EVENT, {
+        bubbles: true,
+        detail: { source: MSG_SOURCE, enabled }
+      })
+    );
+  }
+  function syncMentionFeature() {
+    const enabled = features.mention !== false;
+    if (enabled === lastMentionSent) return;
+    lastMentionSent = enabled;
+    document.dispatchEvent(
+      new CustomEvent(MENTION_FEATURE_EVENT, {
         bubbles: true,
         detail: { source: MSG_SOURCE, enabled }
       })
@@ -4324,6 +4337,7 @@ ${v.avatar}`).join("|")}#${viewers.length}/${total}`;
     const detail = event.detail;
     if (!detail || detail.source !== MSG_SOURCE) return;
     syncWebLayout();
+    syncMentionFeature();
     const next = {
       viewers: Array.isArray(detail.viewers) ? detail.viewers : [],
       total: Number(detail.total) || 0,
@@ -4409,6 +4423,7 @@ ${v.avatar}`).join("|")}#${viewers.length}/${total}`;
         if (!extensionAlive() || area !== "sync" || !changes.features) return;
         features = await readFeatures();
         syncWebLayout();
+        syncMentionFeature();
         apply();
       });
     } catch {

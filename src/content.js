@@ -29,6 +29,7 @@ import {
   SEARCH_SETTINGS_ID,
   SNAPSHOT_EVENT,
   WANDER_ROOT_ID,
+  MENTION_FEATURE_EVENT,
   WEB_LAYOUT_EVENT,
   extensionAlive,
   isDocDetailPage,
@@ -54,6 +55,7 @@ let contentReadyFor = "";
 let lastPageKey = "";
 let applyRetryTimer = 0;
 let lastWebLayoutSent = null;
+let lastMentionSent = null;
 let pendingApply = false;
 let quietTimer = 0;
 const editing = watchEditing({
@@ -97,6 +99,18 @@ function syncWebLayout() {
   lastWebLayoutSent = enabled;
   document.dispatchEvent(
     new CustomEvent(WEB_LAYOUT_EVENT, {
+      bubbles: true,
+      detail: { source: MSG_SOURCE, enabled },
+    })
+  );
+}
+
+function syncMentionFeature() {
+  const enabled = features.mention !== false;
+  if (enabled === lastMentionSent) return;
+  lastMentionSent = enabled;
+  document.dispatchEvent(
+    new CustomEvent(MENTION_FEATURE_EVENT, {
       bubbles: true,
       detail: { source: MSG_SOURCE, enabled },
     })
@@ -245,6 +259,7 @@ function onSnapshot(event) {
   if (!detail || detail.source !== MSG_SOURCE) return;
   // 收到快照说明 MAIN 已就绪，趁机把开关状态同步过去
   syncWebLayout();
+  syncMentionFeature();
   const next = {
     viewers: Array.isArray(detail.viewers) ? detail.viewers : [],
     total: Number(detail.total) || 0,
@@ -337,6 +352,7 @@ async function startApp() {
       if (!extensionAlive() || area !== "sync" || !changes.features) return;
       features = await readFeatures();
       syncWebLayout();
+      syncMentionFeature();
       apply();
     });
   } catch {

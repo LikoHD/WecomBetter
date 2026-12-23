@@ -22,6 +22,7 @@ import {
   SILENT_PANEL_CLASS,
   SNAPSHOT_EVENT,
   WANDER_ROOT_ID,
+  MENTION_FEATURE_EVENT,
   WEB_LAYOUT_EVENT,
   WEB_LAYOUT_TYPE,
   asUserList,
@@ -1173,6 +1174,7 @@ let forgetMentionTimer = 0;
 let meloCaretTimer = 0;
 let meloModelTimer = 0;
 let mentionQueryUntil = 0;
+let mentionEnabled = true;
 let lastMeloCaret = "";
 const nativeItemCache = new Map();
 
@@ -1472,6 +1474,7 @@ function armMention(captured, collapseEnd) {
 }
 
 function publishMention() {
+  if (!mentionEnabled) return;
   window.clearTimeout(meloCaretTimer);
   meloCaretTimer = 0;
   const hit = isDocDetailPage() ? readMention() : null;
@@ -1500,6 +1503,22 @@ function publishMention() {
   if (caretKey === lastMeloCaret) return;
   lastMeloCaret = caretKey;
   meloCaretTimer = window.setTimeout(publishMention, MELO_CARET_SETTLE_MS);
+}
+
+function onMentionFeatureMessage(event) {
+  const detail = event.detail;
+  if (!detail || detail.source !== MSG_SOURCE) return;
+  mentionEnabled = detail.enabled !== false;
+  if (mentionEnabled) return;
+  mentionActive = false;
+  savedMention = null;
+  lastMeloCaret = "";
+  window.clearTimeout(mentionTimer);
+  mentionTimer = 0;
+  window.clearTimeout(meloModelTimer);
+  meloModelTimer = 0;
+  window.clearTimeout(meloCaretTimer);
+  meloCaretTimer = 0;
 }
 
 function onPickMention(event) {
@@ -1551,11 +1570,17 @@ function onPickMention(event) {
 }
 
 function scheduleMention(event) {
-  // 普通敲字不可能凭空产生 @：没有正在跟踪的提及就不要每按一个键都去读文本流和选区，
-  // 把输入事务上的任务队列留给编辑器自己的逐字提交（Markdown 就靠这个）。
-  if (event?.type === "input" && typeof event.data === "string") {
-    if (event.data.includes("@")) mentionQueryUntil = Date.now() + 1200;
-    else if (!mentionActive && !savedMention && Date.now() > mentionQueryUntil) return;
+  if (!mentionEnabled) return;
+  const type = event?.type;
+  // 普通敲字不会凭空产生 @：没有正在跟踪的提及就不要每次 keyup / 滚轮 / 回车提交
+  // 都去读文本流和选区，把输入事务上的任务队列留给编辑器自己的逐字提交（Markdown 就靠这个）。
+  // selectionchange 仍保留，面板要在光标移进已有 @ 关键字时打开；input 无 data 时也保留原行为。
+  if (type !== "selectionchange") {
+    const data = typeof event?.data === "string" ? event.data : "";
+    const key = typeof event?.key === "string" ? event.key : "";
+    const sawAt = data.includes("@") || (type === "keyup" && key.includes("@"));
+    if (sawAt) mentionQueryUntil = Date.now() + 1200;
+    else if (type !== "input" && !mentionActive && !savedMention && Date.now() > mentionQueryUntil) return;
   }
   if (event?.target?.id === MELO_INPUT_ID) {
     // 原生 input 通知先于模型提交；短暂等待后再读，包含删除最后一个字符的场景。
@@ -1765,11 +1790,12 @@ function onInsertDoc(event) {
   dispatchMention({ active: false });
 }
 
-window.__WECOM_BETTER__ = "1.1.17";
+window.__WECOM_BETTER__ = "1.1.18";
 document.addEventListener(HELLO_EVENT, publish);
 document.addEventListener(WEB_LAYOUT_EVENT, onWebLayoutMessage);
 document.addEventListener(INSERT_DOC_EVENT, onInsertDoc);
 document.addEventListener(PICK_MENTION_EVENT, onPickMention);
+document.addEventListener(MENTION_FEATURE_EVENT, onMentionFeatureMessage);
 document.addEventListener("selectionchange", scheduleMention);
 document.addEventListener("keyup", scheduleMention, true);
 document.addEventListener("mouseup", scheduleMention, true);

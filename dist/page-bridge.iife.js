@@ -93,6 +93,7 @@
   var SNAPSHOT_EVENT = "wecom-better:snapshot";
   var HELLO_EVENT = "wecom-better:hello";
   var WEB_LAYOUT_EVENT = "wecom-better:web-layout";
+  var MENTION_FEATURE_EVENT = "wecom-better:mention-feature";
   var WEB_LAYOUT_TYPE = 8;
   var MENTION_EVENT = "wecom-better:mention";
   var INSERT_DOC_EVENT = "wecom-better:insert-doc";
@@ -1146,6 +1147,7 @@
   var meloCaretTimer = 0;
   var meloModelTimer = 0;
   var mentionQueryUntil = 0;
+  var mentionEnabled = true;
   var lastMeloCaret = "";
   var nativeItemCache = /* @__PURE__ */ new Map();
   function nativeItemKey(text) {
@@ -1393,6 +1395,7 @@
     selectLocated(located, collapseEnd);
   }
   function publishMention() {
+    if (!mentionEnabled) return;
     window.clearTimeout(meloCaretTimer);
     meloCaretTimer = 0;
     const hit = isDocDetailPage() ? readMention() : null;
@@ -1420,6 +1423,21 @@
     if (caretKey === lastMeloCaret) return;
     lastMeloCaret = caretKey;
     meloCaretTimer = window.setTimeout(publishMention, MELO_CARET_SETTLE_MS);
+  }
+  function onMentionFeatureMessage(event) {
+    const detail = event.detail;
+    if (!detail || detail.source !== MSG_SOURCE) return;
+    mentionEnabled = detail.enabled !== false;
+    if (mentionEnabled) return;
+    mentionActive = false;
+    savedMention = null;
+    lastMeloCaret = "";
+    window.clearTimeout(mentionTimer);
+    mentionTimer = 0;
+    window.clearTimeout(meloModelTimer);
+    meloModelTimer = 0;
+    window.clearTimeout(meloCaretTimer);
+    meloCaretTimer = 0;
   }
   function onPickMention(event) {
     const detail = event.detail;
@@ -1466,9 +1484,14 @@
     }, 80);
   }
   function scheduleMention(event) {
-    if (event?.type === "input" && typeof event.data === "string") {
-      if (event.data.includes("@")) mentionQueryUntil = Date.now() + 1200;
-      else if (!mentionActive && !savedMention && Date.now() > mentionQueryUntil) return;
+    if (!mentionEnabled) return;
+    const type = event?.type;
+    if (type !== "selectionchange") {
+      const data = typeof event?.data === "string" ? event.data : "";
+      const key = typeof event?.key === "string" ? event.key : "";
+      const sawAt = data.includes("@") || type === "keyup" && key.includes("@");
+      if (sawAt) mentionQueryUntil = Date.now() + 1200;
+      else if (type !== "input" && !mentionActive && !savedMention && Date.now() > mentionQueryUntil) return;
     }
     if (event?.target?.id === MELO_INPUT_ID) {
       window.clearTimeout(meloModelTimer);
@@ -1648,11 +1671,12 @@
     mentionActive = false;
     dispatchMention({ active: false });
   }
-  window.__WECOM_BETTER__ = "1.1.17";
+  window.__WECOM_BETTER__ = "1.1.18";
   document.addEventListener(HELLO_EVENT, publish);
   document.addEventListener(WEB_LAYOUT_EVENT, onWebLayoutMessage);
   document.addEventListener(INSERT_DOC_EVENT, onInsertDoc);
   document.addEventListener(PICK_MENTION_EVENT, onPickMention);
+  document.addEventListener(MENTION_FEATURE_EVENT, onMentionFeatureMessage);
   document.addEventListener("selectionchange", scheduleMention);
   document.addEventListener("keyup", scheduleMention, true);
   document.addEventListener("mouseup", scheduleMention, true);
