@@ -444,3 +444,44 @@ test("production MAIN waits for the quiet window and never switches layout while
   await expect.poll(() => page.evaluate(() => snapshots), { timeout: 4000 }).toBeGreaterThan(0);
   expect(await page.evaluate(() => switches)).toEqual([]);
 });
+
+test("production MAIN clears a stale list property cache and reflows the list paragraph", async ({ page }) => {
+  await openCanvas(page);
+  await page.evaluate(() => {
+    class GCPRange { constructor(begin, len) { this.gcpBegin = begin; this.len = len; } }
+    window.modelText = "实验\r";
+    window.cleared = [];
+    window.reflows = [];
+    window.cache = [{ pStyle: { val: "body" } }]; // 缓存成了普通 ParagraphProperty，没有 ListInfo 字段
+    const listInfo = { actualText: "●", listId: "list-1", listFmt: 24 };
+    const pm = {
+      getKeys(key) { return key === 2 ? cache.slice() : null; },
+      clearKeysInRange(range) { cleared.push({ begin: range.gcpBegin, len: range.len }); cache = null; },
+    };
+    const para = { begin: () => 0, end: () => 3, length: () => 3 };
+    window.pad = { editor: {
+      fire() {},
+      forceReflow(range) { reflows.push({ begin: range.gcpBegin, len: range.len }); cache = [listInfo]; },
+      layoutController: { isFullLayoutFinished: true, env: { propertyManager: pm } },
+      _state: {
+        selection: { gcpRange: new GCPRange(2, 0) },
+        getTextStream: () => ({
+          textPool: { size: () => modelText.length, subText: (start, len) => modelText.slice(start, start + len) },
+          createParagraphIterator: () => ({ getCloneProperty: () => ({ pStyle: { val: "body" }, numPr: { numId: { val: "list-1" }, ilvl: { val: 0 } } }) }),
+        }),
+      },
+      service: {
+        getSelection: () => ({ getParaRange: () => para }),
+      },
+    } };
+    document.getElementById("melo-hidden-editor").focus();
+  });
+  await page.addScriptTag({ path: path.join(repo, "dist/page-bridge.iife.js") });
+  await page.waitForTimeout(150);
+  await page.evaluate(() => document.getElementById("melo-hidden-editor").dispatchEvent(new InputEvent("input", { bubbles: true, data: " " })));
+  await expect.poll(() => page.evaluate(() => ({ cleared: cleared.length, reflows: reflows.length })), { timeout: 2500 }).toEqual({ cleared: 1, reflows: 1 });
+  expect(await page.evaluate(() => ({ cleared, reflows }))).toEqual({
+    cleared: [{ begin: 0, len: 3 }],
+    reflows: [{ begin: 0, len: 3 }],
+  });
+});

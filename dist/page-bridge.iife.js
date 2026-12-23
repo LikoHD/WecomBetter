@@ -187,10 +187,17 @@
   var webLayoutUntil = 0;
   var webLayoutEditedDocId = "";
   var webLayoutAttemptAt = 0;
+  var listRepairCaret = -1;
   var editing = watchEditing({
-    onIdle: schedulePublish,
-    onEdit() {
+    onIdle() {
+      repairListMarker();
+      schedulePublish();
+    },
+    onEdit(event) {
       hookMarkdownGuard();
+      const editor = window.pad?.editor || window.xEditor;
+      const pos = Number(editor?._state?.selection?.gcpRange?.gcpBegin);
+      if (Number.isFinite(pos) && pos >= 0) listRepairCaret = pos;
       const path = parseDocPath(location.pathname);
       if (path?.kind !== "doc") return;
       webLayoutEditedDocId = path.id;
@@ -646,6 +653,93 @@
     mdGuardBootTries += 1;
     window.setTimeout(bootstrapMarkdownGuard, 250);
   }
+  function paragraphIsList(editor, para) {
+    try {
+      const it = editor?._state?.getTextStream?.()?.createParagraphIterator?.(para);
+      const prop = it && (typeof it.getCloneProperty === "function" ? it.getCloneProperty() : it.getProperty?.());
+      const numId = prop?.numPr?.numId;
+      const value = numId && typeof numId === "object" ? numId.val ?? numId : numId;
+      return Boolean(value);
+    } catch {
+      return false;
+    }
+  }
+  function cachedPropIsListInfo(prop) {
+    if (!prop || typeof prop !== "object") return false;
+    try {
+      return "actualText" in prop || "listId" in prop || "listMarkerSpanProp" in prop || "listFmt" in prop;
+    } catch {
+      return false;
+    }
+  }
+  function repairListParagraph(editor, para) {
+    if (!para || !paragraphIsList(editor, para)) return false;
+    const lc = editor?.layoutController;
+    if (lc && lc.isFullLayoutFinished === false) return false;
+    const pm = lc?.env?.propertyManager;
+    if (!pm || typeof pm.getKeys !== "function" || typeof pm.clearKeysInRange !== "function") return false;
+    const begin = typeof para.begin === "function" ? Number(para.begin()) : Number(para.begin);
+    const len = typeof para.length === "function" ? Number(para.length()) : Number(para.len || 0);
+    if (!Number.isFinite(begin) || !Number.isFinite(len) || len <= 0) return false;
+    const endKey = typeof para.end === "function" ? Number(para.end()) - 1 : begin + len - 1;
+    let keys = null;
+    try {
+      keys = pm.getKeys(endKey);
+    } catch {
+      return false;
+    }
+    if (!keys || !keys.length || keys.some(cachedPropIsListInfo)) return false;
+    const RangeCtor = editor?._state?.selection?.gcpRange?.constructor;
+    if (typeof RangeCtor !== "function" || typeof editor.forceReflow !== "function") return false;
+    let range;
+    try {
+      range = new RangeCtor(begin, len);
+    } catch {
+      return false;
+    }
+    try {
+      pm.clearKeysInRange(range);
+      editor.forceReflow(range);
+    } catch {
+      return false;
+    }
+    return true;
+  }
+  var listRepairRetryTimer = 0;
+  var listRepairRetry = 0;
+  function repairListMarker(attempt = 0) {
+    if (editing.isEditing() || editing.isComposing()) return;
+    const editor = window.pad?.editor || window.xEditor;
+    const state = editor?._state;
+    if (!state || !editor?.service?.getSelection) return;
+    const targets = [];
+    const add = function(pos) {
+      const n = Number(pos);
+      if (!Number.isFinite(n) || n < 0) return;
+      try {
+        const para = editor.service.getSelection().getParaRange(n);
+        if (!para) return;
+        const begin = typeof para.begin === "function" ? Number(para.begin()) : Number(para.begin);
+        if (!Number.isFinite(begin) || targets.some((item) => item.begin === begin)) return;
+        targets.push({ begin, para });
+      } catch {
+      }
+    };
+    const caret = Number(state.selection?.gcpRange?.gcpBegin);
+    if (Number.isFinite(caret)) add(caret);
+    if (listRepairCaret >= 0 && listRepairCaret !== caret) add(listRepairCaret);
+    let repaired = false;
+    targets.forEach(function(item) {
+      if (repairListParagraph(editor, item.para)) repaired = true;
+    });
+    if (repaired && attempt < 2 && !listRepairRetryTimer) {
+      listRepairRetry = attempt;
+      listRepairRetryTimer = window.setTimeout(function() {
+        listRepairRetryTimer = 0;
+        repairListMarker(listRepairRetry + 1);
+      }, 160);
+    }
+  }
   function revealNativePanel() {
     document.documentElement.classList.remove(SILENT_PANEL_CLASS);
   }
@@ -933,6 +1027,8 @@
     const path = parseDocPath(location.pathname);
     if (!path || path.kind !== "doc") return;
     if (editing.isEditing() || editing.idleFor() < UI_IDLE_MS) return;
+    const layoutController = window.pad?.editor?.layoutController;
+    if (layoutController && layoutController.isFullLayoutFinished === false) return;
     if (webLayoutEditedDocId === path.id) return;
     if (webLayoutDocId !== path.id) {
       webLayoutDocId = path.id;
@@ -1029,6 +1125,7 @@
     hookEditorUpdates();
     hookMarkdownGuard();
     applyWebLayoutIfNeeded();
+    repairListMarker();
     const viewers = collectViewers() || [];
     const total = collectTotalCount(viewers.length);
     if (viewers.length) primed = true;
@@ -1671,7 +1768,7 @@
     mentionActive = false;
     dispatchMention({ active: false });
   }
-  window.__WECOM_BETTER__ = "1.1.18";
+  window.__WECOM_BETTER__ = "1.1.19";
   document.addEventListener(HELLO_EVENT, publish);
   document.addEventListener(WEB_LAYOUT_EVENT, onWebLayoutMessage);
   document.addEventListener(INSERT_DOC_EVENT, onInsertDoc);

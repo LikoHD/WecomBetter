@@ -48,12 +48,19 @@ let webLayoutDocId = "";
 let webLayoutUntil = 0;
 let webLayoutEditedDocId = "";
 let webLayoutAttemptAt = 0;
+let listRepairCaret = -1;
 
 const editing = watchEditing({
-  onIdle: schedulePublish,
-  onEdit() {
+  onIdle() {
+    repairListMarker();
+    schedulePublish();
+  },
+  onEdit(event) {
     // 编辑器对象可能被重建（例如切版式）；每次按键先确认 Markdown 兜底钩子还挂着。
     hookMarkdownGuard();
+    const editor = window.pad?.editor || window.xEditor;
+    const pos = Number(editor?._state?.selection?.gcpRange?.gcpBegin);
+    if (Number.isFinite(pos) && pos >= 0) listRepairCaret = pos;
     const path = parseDocPath(location.pathname);
     if (path?.kind !== "doc") return;
     webLayoutEditedDocId = path.id;
@@ -599,6 +606,103 @@ function bootstrapMarkdownGuard() {
   window.setTimeout(bootstrapMarkdownGuard, 250);
 }
 
+// 企微在长文档里偶发把列表段落的段落属性缓存成普通 ParagraphProperty（模型里的 numPr 还在，
+// 但缓存里没有 ListInfo），之后重排这一段就不再画圆点/编号，撤销或改字才可能恢复。
+// 输入停下来后核对光标和刚编辑过的段落：缓存不是 ListInfo 就清掉并重排这一段。
+function paragraphIsList(editor, para) {
+  try {
+    const it = editor?._state?.getTextStream?.()?.createParagraphIterator?.(para);
+    const prop = it && (typeof it.getCloneProperty === "function" ? it.getCloneProperty() : it.getProperty?.());
+    const numId = prop?.numPr?.numId;
+    const value = numId && typeof numId === "object" ? numId.val ?? numId : numId;
+    return Boolean(value);
+  } catch {
+    return false;
+  }
+}
+
+function cachedPropIsListInfo(prop) {
+  if (!prop || typeof prop !== "object") return false;
+  try {
+    return "actualText" in prop || "listId" in prop || "listMarkerSpanProp" in prop || "listFmt" in prop;
+  } catch {
+    return false;
+  }
+}
+
+function repairListParagraph(editor, para) {
+  if (!para || !paragraphIsList(editor, para)) return false;
+  const lc = editor?.layoutController;
+  if (lc && lc.isFullLayoutFinished === false) return false;
+  const pm = lc?.env?.propertyManager;
+  if (!pm || typeof pm.getKeys !== "function" || typeof pm.clearKeysInRange !== "function") return false;
+  const begin = typeof para.begin === "function" ? Number(para.begin()) : Number(para.begin);
+  const len = typeof para.length === "function" ? Number(para.length()) : Number(para.len || 0);
+  if (!Number.isFinite(begin) || !Number.isFinite(len) || len <= 0) return false;
+  const endKey = typeof para.end === "function" ? Number(para.end()) - 1 : begin + len - 1;
+  let keys = null;
+  try {
+    keys = pm.getKeys(endKey);
+  } catch {
+    return false;
+  }
+  // 刚清过缓存、重排还没落完时缓存是空的，等编辑器自己填；只有已经缓存成非 ListInfo 才需要修。
+  if (!keys || !keys.length || keys.some(cachedPropIsListInfo)) return false;
+  const RangeCtor = editor?._state?.selection?.gcpRange?.constructor;
+  if (typeof RangeCtor !== "function" || typeof editor.forceReflow !== "function") return false;
+  let range;
+  try {
+    range = new RangeCtor(begin, len);
+  } catch {
+    return false;
+  }
+  try {
+    pm.clearKeysInRange(range);
+    editor.forceReflow(range);
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+let listRepairRetryTimer = 0;
+let listRepairRetry = 0;
+
+function repairListMarker(attempt = 0) {
+  if (editing.isEditing() || editing.isComposing()) return;
+  const editor = window.pad?.editor || window.xEditor;
+  const state = editor?._state;
+  if (!state || !editor?.service?.getSelection) return;
+  const targets = [];
+  const add = function (pos) {
+    const n = Number(pos);
+    if (!Number.isFinite(n) || n < 0) return;
+    try {
+      const para = editor.service.getSelection().getParaRange(n);
+      if (!para) return;
+      const begin = typeof para.begin === "function" ? Number(para.begin()) : Number(para.begin);
+      if (!Number.isFinite(begin) || targets.some((item) => item.begin === begin)) return;
+      targets.push({ begin, para });
+    } catch {
+      /* 段落暂时取不到就跳过 */
+    }
+  };
+  const caret = Number(state.selection?.gcpRange?.gcpBegin);
+  if (Number.isFinite(caret)) add(caret);
+  if (listRepairCaret >= 0 && listRepairCaret !== caret) add(listRepairCaret);
+  let repaired = false;
+  targets.forEach(function (item) {
+    if (repairListParagraph(editor, item.para)) repaired = true;
+  });
+  if (repaired && attempt < 2 && !listRepairRetryTimer) {
+    listRepairRetry = attempt;
+    listRepairRetryTimer = window.setTimeout(function () {
+      listRepairRetryTimer = 0;
+      repairListMarker(listRepairRetry + 1);
+    }, 160);
+  }
+}
+
 function revealNativePanel() {
   document.documentElement.classList.remove(SILENT_PANEL_CLASS);
 }
@@ -925,6 +1029,9 @@ function applyWebLayoutIfNeeded() {
   if (!path || path.kind !== "doc") return;
   // 打字期间绝不切版式：switchTo 会重建画布视图，必须等用户停手并且超过插件的安静期。
   if (editing.isEditing() || editing.idleFor() < UI_IDLE_MS) return;
+  // 文档首次整篇排版还没结束时切版式，会让列表段落的属性缓存停在旧状态。
+  const layoutController = window.pad?.editor?.layoutController;
+  if (layoutController && layoutController.isFullLayoutFinished === false) return;
   if (webLayoutEditedDocId === path.id) return;
   if (webLayoutDocId !== path.id) {
     webLayoutDocId = path.id;
@@ -1046,6 +1153,7 @@ function publish() {
   hookEditorUpdates();
   hookMarkdownGuard();
   applyWebLayoutIfNeeded();
+  repairListMarker();
   const viewers = collectViewers() || [];
   const total = collectTotalCount(viewers.length);
   if (viewers.length) primed = true;
@@ -1790,7 +1898,7 @@ function onInsertDoc(event) {
   dispatchMention({ active: false });
 }
 
-window.__WECOM_BETTER__ = "1.1.18";
+window.__WECOM_BETTER__ = "1.1.19";
 document.addEventListener(HELLO_EVENT, publish);
 document.addEventListener(WEB_LAYOUT_EVENT, onWebLayoutMessage);
 document.addEventListener(INSERT_DOC_EVENT, onInsertDoc);
